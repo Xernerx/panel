@@ -155,8 +155,13 @@ export class PanelUpdaterService {
 		}
 
 		try {
-			const { stdout: headOut } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: this.repoDir, timeout: 4000 });
-			status.currentCommit = headOut.trim();
+			try {
+				const { stdout: headOut } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: this.repoDir, timeout: 4000 });
+				status.currentCommit = headOut.trim();
+			} catch {
+				// Unborn HEAD (e.g. initialized from tarball before first checkout)
+				status.currentCommit = undefined;
+			}
 
 			if (options?.fetchRemote) {
 				await execFileAsync('git', ['fetch', 'origin', this.branch, '--quiet'], { cwd: this.repoDir, timeout: 15_000 });
@@ -169,12 +174,17 @@ export class PanelUpdaterService {
 				});
 				status.latestCommit = remoteOut.trim();
 
-				const { stdout: countOut } = await execFileAsync('git', ['rev-list', '--count', `HEAD..origin/${this.branch}`], {
-					cwd: this.repoDir,
-					timeout: 4000,
-				});
-				status.behindCount = Number.parseInt(countOut.trim(), 10) || 0;
-				status.updateAvailable = status.behindCount > 0;
+				if (status.currentCommit) {
+					const { stdout: countOut } = await execFileAsync('git', ['rev-list', '--count', `HEAD..origin/${this.branch}`], {
+						cwd: this.repoDir,
+						timeout: 4000,
+					});
+					status.behindCount = Number.parseInt(countOut.trim(), 10) || 0;
+					status.updateAvailable = status.behindCount > 0;
+				} else {
+					status.behindCount = 1;
+					status.updateAvailable = true;
+				}
 
 				const { stdout: metaOut } = await execFileAsync('git', ['log', '-1', '--pretty=format:%s%n%cI', `origin/${this.branch}`], {
 					cwd: this.repoDir,
@@ -237,15 +247,16 @@ export class PanelUpdaterService {
 			'utf8'
 		);
 
-		const gitSyncSteps = status.hasGitRepo
-			? [`git fetch origin "${this.branch}"`, `git reset --hard "origin/${this.branch}"`]
-			: [
-					`git init`,
-					`(git remote set-url origin "${this.repoUrl}" 2>/dev/null || git remote add origin "${this.repoUrl}")`,
-					`git fetch --depth 1 origin "${this.branch}"`,
-					`git checkout -B "${this.branch}" FETCH_HEAD`,
-					`git reset --hard FETCH_HEAD`,
-				];
+		const gitSyncSteps =
+			status.hasGitRepo && status.currentCommit
+				? [`git fetch origin "${this.branch}"`, `git reset --hard "origin/${this.branch}"`]
+				: [
+						`git init`,
+						`(git remote set-url origin "${this.repoUrl}" 2>/dev/null || git remote add origin "${this.repoUrl}")`,
+						`git fetch --depth 1 origin "${this.branch}"`,
+						`git checkout -f -B "${this.branch}" FETCH_HEAD`,
+						`git reset --hard FETCH_HEAD`,
+					];
 
 		const defaultScript = [
 			`cd "${this.repoDir}"`,
