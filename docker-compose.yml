@@ -1,0 +1,45 @@
+services:
+    panel:
+        build:
+            context: .
+            dockerfile: Dockerfile
+        container_name: xernerx-panel
+        restart: unless-stopped
+        ports:
+            - '4060:4060'
+        environment:
+            PANEL_PORT: 4060
+            PANEL_DATA_DIR: /data
+            PANEL_ADMIN_PASSWORD: ${PANEL_ADMIN_PASSWORD:-}
+            PANEL_ENCRYPTION_KEY: ${PANEL_ENCRYPTION_KEY:-}
+            PANEL_PULSE_API_URL: ${PANEL_PULSE_API_URL:-https://pulse.xernerx.com}
+            PANEL_PULSE_RELAY_URL: ${PANEL_PULSE_RELAY_URL:-wss://relay.pulse.xernerx.com}
+            PANEL_AUTO_PULSE_HEADLESS: 'false'
+            PANEL_PULSE_HEADLESS_URL: http://pulse-headless:4050
+            PANEL_PULSE_HEADLESS_PORT: 4050
+        volumes:
+            - /var/run/docker.sock:/var/run/docker.sock
+            - panel_data:/data
+        depends_on:
+            - pulse-headless
+
+    pulse-headless:
+        build:
+            context: ${PULSE_CONTEXT_DIR:-https://github.com/Xernerx/pulse.git#main}
+            dockerfile: clients/headless/Dockerfile
+        container_name: xernerx-pulse-headless
+        restart: unless-stopped
+        ports:
+            - '4050:4050'
+        environment:
+            PULSE_WEB_UI: 'true'
+            PULSE_WEB_HOST: 0.0.0.0
+            PULSE_WEB_PORT: 4050
+            PULSE_CLOUD_API_URL: ${PANEL_PULSE_API_URL:-https://pulse.xernerx.com}
+            PULSE_RELAY_WS_URL: ${PANEL_PULSE_RELAY_URL:-wss://relay.pulse.xernerx.com}
+        volumes:
+            - pulse_headless_config:/etc/xernerx-pulse
+
+volumes:
+    panel_data:
+    pulse_headless_config:

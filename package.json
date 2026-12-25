@@ -1,0 +1,33 @@
+{
+	"name": "@xernerx/panel-root",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Xernerx Panel — Headless Docker Manager, Git Deploy Engine & Pulse Slave Node",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/Xernerx/panel.git"
+	},
+	"packageManager": "pnpm@12.30.1",
+	"scripts": {
+		"dev": "node scripts/dev.mjs",
+		"dev:daemon": "pnpm --filter @xernerx/panel-daemon dev",
+		"dev:web": "pnpm --filter @xernerx/panel-web dev",
+		"build:shared": "pnpm --filter @xernerx/panel-shared build",
+		"build": "pnpm --filter @xernerx/panel-shared build && pnpm --filter @xernerx/panel-daemon build && pnpm --filter @xernerx/panel-web build",
+		"start": "pnpm --filter @xernerx/panel-daemon start",
+		"typecheck": "pnpm build:shared && pnpm -r typecheck",
+		"test": "pnpm build:shared && pnpm --filter @xernerx/panel-shared test && pnpm --filter @xernerx/panel-daemon test",
+		"format": "prettier --write .",
+		"commit": "node scripts/commit.mjs",
+		"changeset": "changeset",
+		"changeset:status": "changeset status",
+		"changeset:version": "changeset version",
+		"changeset:tag": "changeset tag"
+	},
+	"devDependencies": {
+		"@changesets/cli": "^3.0.3",
+		"prettier": "^3.10.1",
+		"typescript": "^5.8.3",
+		"vitest": "^3.2.4"
+	}
+}

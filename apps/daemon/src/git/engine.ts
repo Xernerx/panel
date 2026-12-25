@@ -1,0 +1,945 @@
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import {
+	projectNetworkName,
+	slugifyProjectName,
+	type CreatePanelProjectInput,
+	type CreateProjectServiceInput,
+	type DeploymentRecord,
+	type DeploymentTrigger,
+	type PanelProject,
+	type ProjectService,
+	type UpdatePanelProjectInput,
+	type UpdateProjectServiceInput,
+} from '@xernerx/panel-shared';
+import type { DockerAdapter } from '../docker/adapter.js';
+import type { EnvVaultService } from '../env/service.js';
+import type { EncryptedBlob, PanelVault } from '../store/vault.js';
+
+const execFileAsync = promisify(execFile);
+
+interface StoredProject {
+	id: string;
+	name: string;
+	slug: string;
+	description?: string;
+	networkName: string;
+	allowedUserIds?: string[];
+	allowedPulseUsernames?: string[];
+	createdAt: string;
+	updatedAt: string;
+}
+
+interface StoredService extends Omit<ProjectService, 'hasGitToken' | 'envCount' | 'networkName'> {
+	encryptedGitToken?: EncryptedBlob;
+}
+
+export interface DeployLogEvent {
+	deploymentId: string;
+	stream: 'stdout' | 'stderr' | 'system';
+	line: string;
+	timestamp: string;
+}
+
+const PROJECTS_FILE = 'panel-projects.json';
+const SERVICES_FILE = 'panel-services.json';
+const DEPLOYMENTS_FILE = 'deployments.json';
+
+export class GitDeployEngine {
+	private readonly vault: PanelVault;
+	private readonly envService: EnvVaultService;
+	private readonly docker: DockerAdapter;
+	private readonly logBus = new EventEmitter();
+	private readonly activeDeployments = new Set<string>();
+	private readonly dryRunDocker: boolean;
+
+	constructor(vault: PanelVault, envService: EnvVaultService, docker: DockerAdapter, options?: { dryRunDocker?: boolean }) {
+		this.vault = vault;
+		this.envService = envService;
+		this.docker = docker;
+		this.dryRunDocker = Boolean(options?.dryRunDocker);
+		this.logBus.setMaxListeners(100);
+	}
+
+	public getServiceDir(projectId: string, serviceId: string): string {
+		return path.join(this.vault.dataDir, 'projects', projectId, 'services', serviceId, 'repo');
+	}
+
+	private getServiceMetaDir(projectId: string, serviceId: string): string {
+		return path.join(this.vault.dataDir, 'projects', projectId, 'services', serviceId);
+	}
+
+	private getProjectMetaDir(projectId: string): string {
+		return path.join(this.vault.dataDir, 'projects', projectId);
+	}
+
+	private getDeployLogPath(deploymentId: string): string {
+		return path.join(this.vault.dataDir, 'logs', 'deployments', `${deploymentId}.log`);
+	}
+
+	private readProjectsRaw(): StoredProject[] {
+		return this.vault.readJson<StoredProject[]>(PROJECTS_FILE, []);
+	}
+
+	private writeProjectsRaw(list: StoredProject[]): void {
+		this.vault.writeJson(PROJECTS_FILE, list);
+	}
+
+	private readServicesRaw(): StoredService[] {
+		return this.vault.readJson<StoredService[]>(SERVICES_FILE, []);
+	}
+
+	private writeServicesRaw(list: StoredService[]): void {
+		this.vault.writeJson(SERVICES_FILE, list);
+	}
+
+	private readDeploymentsRaw(): DeploymentRecord[] {
+		return this.vault.readJson<DeploymentRecord[]>(DEPLOYMENTS_FILE, []);
+	}
+
+	private writeDeploymentsRaw(list: DeploymentRecord[]): void {
+		this.vault.writeJson(DEPLOYMENTS_FILE, list.slice(0, 250));
+	}
+
+	private toPublicProject(raw: StoredProject, allServices: StoredService[]): PanelProject {
+		const svcs = allServices.filter((s) => s.projectId === raw.id);
+		const running = svcs.filter((s) => s.lastDeploymentStatus === 'running').length;
+		return {
+			...raw,
+			allowedUserIds: raw.allowedUserIds ?? [],
+			allowedPulseUsernames: raw.allowedPulseUsernames ?? [],
+			servicesCount: svcs.length,
+			runningServicesCount: running,
+		};
+	}
+
+	public canUserAccessProject(
+		user: { id: string; username?: string; role: string; authType?: string },
+		project: { allowedUserIds?: string[]; allowedPulseUsernames?: string[] }
+	): boolean {
+		if (user.role === 'owner' || user.role === 'admin') return true;
+		if ((project.allowedUserIds ?? []).includes(user.id)) return true;
+		if (user.authType === 'pulse' && user.username) {
+			return (project.allowedPulseUsernames ?? []).some((u) => u.toLowerCase() === user.username!.toLowerCase());
+		}
+		return false;
+	}
+
+	public getAllAllowedPulseUsernames(extraAdmins: string[] = []): string[] {
+		const set = new Set<string>();
+		for (const u of extraAdmins) {
+			const clean = u.trim().toLowerCase().replace(/^@/, '');
+			if (clean) set.add(clean);
+		}
+		for (const p of this.readProjectsRaw()) {
+			for (const u of p.allowedPulseUsernames ?? []) {
+				const clean = u.trim().toLowerCase();
+				if (clean) set.add(clean);
+			}
+		}
+		return Array.from(set).sort();
+	}
+
+	public removePulseUsernameFromAllProjects(username: string): void {
+		const lower = username.trim().toLowerCase().replace(/^@/, '');
+		if (!lower) return;
+		const list = this.readProjectsRaw();
+		let changed = false;
+		const next = list.map((p) => {
+			const prev = p.allowedPulseUsernames ?? [];
+			const filtered = prev.filter((u) => u.toLowerCase() !== lower);
+			if (filtered.length !== prev.length) {
+				changed = true;
+				return { ...p, allowedPulseUsernames: filtered, updatedAt: new Date().toISOString() };
+			}
+			return p;
+		});
+		if (changed) this.writeProjectsRaw(next);
+	}
+
+	public hasPulseUsernameAccess(username: string): boolean {
+		const lower = username.trim().toLowerCase();
+		if (!lower) return false;
+		return this.readProjectsRaw().some((p) => (p.allowedPulseUsernames ?? []).some((u) => u.toLowerCase() === lower));
+	}
+
+	private toPublicService(raw: StoredService, project?: StoredProject): ProjectService {
+		const { encryptedGitToken, ...rest } = raw;
+		const resolvedProject = project ?? this.readProjectsRaw().find((p) => p.id === raw.projectId);
+		return {
+			...rest,
+			networkName: resolvedProject?.networkName ?? projectNetworkName('default'),
+			hasGitToken: Boolean(encryptedGitToken),
+			envCount: this.envService.countForProject(raw.id),
+		};
+	}
+
+	// ---------------------------------------------------------------------------
+	// Projects (Easypanel-style groups with a shared Docker network)
+	// ---------------------------------------------------------------------------
+
+	public listProjects(): PanelProject[] {
+		const services = this.readServicesRaw();
+		return this.readProjectsRaw().map((p) => this.toPublicProject(p, services));
+	}
+
+	public getProject(projectId: string): PanelProject | null {
+		const found = this.readProjectsRaw().find((p) => p.id === projectId);
+		if (!found) return null;
+		return this.toPublicProject(found, this.readServicesRaw());
+	}
+
+	public async createProject(input: CreatePanelProjectInput): Promise<PanelProject> {
+		const list = this.readProjectsRaw();
+		const now = new Date().toISOString();
+		const baseSlug = slugifyProjectName(input.name);
+		let slug = baseSlug;
+		let suffix = 2;
+		while (list.some((p) => p.slug === slug)) {
+			slug = `${baseSlug}-${suffix++}`;
+		}
+
+		const networkName = projectNetworkName(slug);
+		const project: StoredProject = {
+			id: crypto.randomUUID(),
+			name: input.name,
+			slug,
+			description: input.description || undefined,
+			networkName,
+			allowedUserIds: [],
+			allowedPulseUsernames: [],
+			createdAt: now,
+			updatedAt: now,
+		};
+
+		list.unshift(project);
+		this.writeProjectsRaw(list);
+		fs.mkdirSync(this.getProjectMetaDir(project.id), { recursive: true });
+
+		// Proactively create the project's shared Docker bridge network if Docker is reachable
+		try {
+			await this.docker.ensureNetwork(networkName, {
+				'xernerx.panel.project': project.id,
+				'xernerx.panel.project.slug': project.slug,
+			});
+		} catch {
+			// Will be retried automatically on first service deploy if Docker is currently offline
+		}
+
+		return this.toPublicProject(project, this.readServicesRaw());
+	}
+
+	public updateProject(projectId: string, input: UpdatePanelProjectInput): PanelProject | null {
+		const list = this.readProjectsRaw();
+		const idx = list.findIndex((p) => p.id === projectId);
+		if (idx < 0) return null;
+
+		const current = list[idx]!;
+		const next: StoredProject = {
+			...current,
+			name: input.name ?? current.name,
+			description: input.description === null ? undefined : (input.description ?? current.description),
+			allowedUserIds: input.allowedUserIds !== undefined ? Array.from(new Set(input.allowedUserIds)) : (current.allowedUserIds ?? []),
+			allowedPulseUsernames:
+				input.allowedPulseUsernames !== undefined
+					? Array.from(new Set(input.allowedPulseUsernames.map((u) => u.trim().toLowerCase()).filter(Boolean)))
+					: (current.allowedPulseUsernames ?? []),
+			updatedAt: new Date().toISOString(),
+		};
+
+		list[idx] = next;
+		this.writeProjectsRaw(list);
+		return this.toPublicProject(next, this.readServicesRaw());
+	}
+
+	public async deleteProject(projectId: string, removeFiles = true): Promise<boolean> {
+		const projects = this.readProjectsRaw();
+		const target = projects.find((p) => p.id === projectId);
+		if (!target) return false;
+
+		// Cascade delete all services inside this project
+		const services = this.readServicesRaw().filter((s) => s.projectId === projectId);
+		for (const svc of services) {
+			await this.deleteService(svc.id, removeFiles);
+		}
+
+		this.writeProjectsRaw(projects.filter((p) => p.id !== projectId));
+
+		if (removeFiles) {
+			try {
+				fs.rmSync(this.getProjectMetaDir(projectId), { recursive: true, force: true });
+			} catch {
+				// ignore
+			}
+		}
+
+		// Clean up the project's shared Docker network (best-effort)
+		try {
+			const nets = await this.docker.listNetworks();
+			const net = nets.find((n) => n.name === target.networkName);
+			if (net) await this.docker.removeNetwork(net.id);
+		} catch {
+			// ignore if still referenced or Docker offline
+		}
+
+		return true;
+	}
+
+	// ---------------------------------------------------------------------------
+	// Services (Git repo apps & Docker image services inside a Project)
+	// ---------------------------------------------------------------------------
+
+	public listServices(projectId?: string): ProjectService[] {
+		const projectsById = new Map(this.readProjectsRaw().map((p) => [p.id, p]));
+		const all = this.readServicesRaw();
+		const filtered = projectId ? all.filter((s) => s.projectId === projectId) : all;
+		return filtered.map((s) => this.toPublicService(s, projectsById.get(s.projectId)));
+	}
+
+	public getService(serviceId: string): ProjectService | null {
+		const found = this.readServicesRaw().find((s) => s.id === serviceId);
+		return found ? this.toPublicService(found) : null;
+	}
+
+	public createService(projectId: string, input: CreateProjectServiceInput): ProjectService {
+		const project = this.readProjectsRaw().find((p) => p.id === projectId);
+		if (!project) {
+			throw new Error(`Project "${projectId}" not found`);
+		}
+
+		const list = this.readServicesRaw();
+		const siblings = list.filter((s) => s.projectId === projectId);
+		const now = new Date().toISOString();
+		const baseSlug = slugifyProjectName(input.name);
+		let slug = baseSlug;
+		let suffix = 2;
+		while (siblings.some((s) => s.slug === slug)) {
+			slug = `${baseSlug}-${suffix++}`;
+		}
+
+		const serviceId = crypto.randomUUID();
+		const service: StoredService = {
+			id: serviceId,
+			projectId: project.id,
+			name: input.name,
+			slug,
+			kind: input.kind,
+			preset: input.preset,
+			repoUrl: input.kind === 'git' ? input.repoUrl : undefined,
+			branch: input.branch || 'main',
+			rootDir: input.rootDir || '.',
+			buildMode: input.buildMode || 'auto',
+			composeFile: input.composeFile,
+			dockerfilePath: input.dockerfilePath,
+			encryptedGitToken: input.gitToken ? this.vault.encrypt(input.gitToken) : undefined,
+			webhookSecret: input.kind === 'git' ? crypto.randomBytes(24).toString('hex') : undefined,
+			autoDeployWebhook: input.autoDeployWebhook ?? true,
+			image: input.kind === 'image' ? input.image : undefined,
+			command: input.command || [],
+			ports: input.ports || [],
+			volumes: input.volumes || [],
+			restartPolicy: input.restartPolicy || 'unless-stopped',
+			containerName: `xernerx-${project.slug}-${slug}`,
+			networkAlias: slug,
+			envDirtySince: null,
+			createdAt: now,
+			updatedAt: now,
+		};
+
+		list.unshift(service);
+		this.writeServicesRaw(list);
+		fs.mkdirSync(this.getServiceDir(project.id, service.id), { recursive: true });
+
+		if (input.initialEnv && input.initialEnv.length > 0) {
+			this.envService.upsertMany(
+				service.id,
+				input.initialEnv.map((item) => ({
+					key: item.key,
+					value: item.value,
+					secret: item.secret,
+					scope: 'both',
+				}))
+			);
+		}
+
+		return this.toPublicService(service, project);
+	}
+
+	public updateService(serviceId: string, input: UpdateProjectServiceInput): ProjectService | null {
+		const list = this.readServicesRaw();
+		const idx = list.findIndex((s) => s.id === serviceId);
+		if (idx < 0) return null;
+
+		const current = list[idx]!;
+		const next: StoredService = {
+			...current,
+			name: input.name ?? current.name,
+			repoUrl: input.repoUrl ?? current.repoUrl,
+			branch: input.branch ?? current.branch,
+			rootDir: input.rootDir ?? current.rootDir,
+			buildMode: input.buildMode ?? current.buildMode,
+			composeFile: input.composeFile === null ? undefined : (input.composeFile ?? current.composeFile),
+			dockerfilePath: input.dockerfilePath === null ? undefined : (input.dockerfilePath ?? current.dockerfilePath),
+			image: input.image ?? current.image,
+			command: input.command ?? current.command,
+			ports: input.ports ?? current.ports,
+			volumes: input.volumes ?? current.volumes,
+			restartPolicy: input.restartPolicy ?? current.restartPolicy,
+			autoDeployWebhook: input.autoDeployWebhook ?? current.autoDeployWebhook,
+			encryptedGitToken: input.gitToken === null ? undefined : input.gitToken ? this.vault.encrypt(input.gitToken) : current.encryptedGitToken,
+			updatedAt: new Date().toISOString(),
+		};
+
+		list[idx] = next;
+		this.writeServicesRaw(list);
+		return this.toPublicService(next);
+	}
+
+	public markEnvDirty(serviceId: string): void {
+		const list = this.readServicesRaw();
+		const idx = list.findIndex((s) => s.id === serviceId);
+		if (idx < 0) return;
+		list[idx] = {
+			...list[idx]!,
+			envDirtySince: new Date().toISOString(),
+			updatedAt: new Date().toISOString(),
+		};
+		this.writeServicesRaw(list);
+	}
+
+	public async deleteService(serviceId: string, removeFiles = true): Promise<boolean> {
+		const list = this.readServicesRaw();
+		const target = list.find((s) => s.id === serviceId);
+		if (!target) return false;
+
+		// Stop & remove any managed Docker container(s) belonging to this service
+		try {
+			const containers = await this.docker.listContainers(true);
+			for (const c of containers) {
+				if (c.name === target.containerName || c.labels['xernerx.panel.service'] === target.id || c.labels['com.docker.compose.project'] === target.containerName) {
+					await this.docker.removeContainer(c.id, true).catch(() => {});
+				}
+			}
+		} catch {
+			// Docker may be offline
+		}
+
+		this.writeServicesRaw(list.filter((s) => s.id !== serviceId));
+		this.envService.deleteProject(serviceId);
+
+		if (removeFiles) {
+			try {
+				fs.rmSync(this.getServiceMetaDir(target.projectId, target.id), { recursive: true, force: true });
+			} catch {
+				// ignore
+			}
+		}
+		return true;
+	}
+
+	public async getServiceContainers(serviceId: string) {
+		const service = this.readServicesRaw().find((s) => s.id === serviceId);
+		if (!service) return [];
+		try {
+			const containers = await this.docker.listContainers(true);
+			return containers.filter(
+				(c) => c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id || c.labels['com.docker.compose.project'] === service.containerName
+			);
+		} catch {
+			return [];
+		}
+	}
+
+	public async runServiceAction(serviceId: string, action: 'start' | 'stop' | 'restart'): Promise<number> {
+		const containers = await this.getServiceContainers(serviceId);
+		for (const c of containers) {
+			if (action === 'start') await this.docker.startContainer(c.id);
+			else if (action === 'stop') await this.docker.stopContainer(c.id);
+			else if (action === 'restart') await this.docker.restartContainer(c.id);
+		}
+		if (containers.length > 0) {
+			this.updateServiceDeploymentState(serviceId, {
+				lastDeploymentStatus: action === 'stop' ? 'stopped' : 'running',
+			});
+		}
+		return containers.length;
+	}
+
+	// ---------------------------------------------------------------------------
+	// Deployments & Streaming Logs
+	// ---------------------------------------------------------------------------
+
+	public listDeployments(filter?: { projectId?: string; serviceId?: string }): DeploymentRecord[] {
+		const all = this.readDeploymentsRaw();
+		return all.filter((d) => {
+			if (filter?.serviceId && d.serviceId !== filter.serviceId) return false;
+			if (filter?.projectId && d.projectId !== filter.projectId) return false;
+			return true;
+		});
+	}
+
+	public getDeployment(deploymentId: string): DeploymentRecord | null {
+		return this.readDeploymentsRaw().find((d) => d.id === deploymentId) ?? null;
+	}
+
+	public readDeploymentLogs(deploymentId: string): DeployLogEvent[] {
+		const logPath = this.getDeployLogPath(deploymentId);
+		if (!fs.existsSync(logPath)) return [];
+		const raw = fs.readFileSync(logPath, 'utf8');
+		const out: DeployLogEvent[] = [];
+		for (const line of raw.split('\n')) {
+			if (!line.trim()) continue;
+			try {
+				out.push(JSON.parse(line) as DeployLogEvent);
+			} catch {
+				out.push({ deploymentId, stream: 'stdout', line, timestamp: new Date().toISOString() });
+			}
+		}
+		return out;
+	}
+
+	public subscribeDeploymentLogs(deploymentId: string, onEvent: (ev: DeployLogEvent) => void, onDone?: (record: DeploymentRecord | null) => void): () => void {
+		for (const existing of this.readDeploymentLogs(deploymentId)) {
+			onEvent(existing);
+		}
+		const rec = this.getDeployment(deploymentId);
+		if (rec && (rec.status === 'running' || rec.status === 'failed' || rec.status === 'stopped') && !this.activeDeployments.has(deploymentId)) {
+			onDone?.(rec);
+			return () => {};
+		}
+
+		const logListener = (ev: DeployLogEvent) => {
+			if (ev.deploymentId === deploymentId) onEvent(ev);
+		};
+		const doneListener = (finished: DeploymentRecord) => {
+			if (finished.id === deploymentId) onDone?.(finished);
+		};
+		this.logBus.on('log', logListener);
+		this.logBus.on('done', doneListener);
+		return () => {
+			this.logBus.off('log', logListener);
+			this.logBus.off('done', doneListener);
+		};
+	}
+
+	public verifyWebhookSignature(serviceId: string, rawBody: string | Buffer, headers: Record<string, string | string[] | undefined>): boolean {
+		const raw = this.readServicesRaw().find((s) => s.id === serviceId);
+		if (!raw || raw.kind !== 'git' || !raw.autoDeployWebhook || !raw.webhookSecret) return false;
+
+		const sig256 = headers['x-hub-signature-256'];
+		if (typeof sig256 === 'string' && sig256.startsWith('sha256=')) {
+			const expected = 'sha256=' + crypto.createHmac('sha256', raw.webhookSecret).update(rawBody).digest('hex');
+			const a = Buffer.from(sig256);
+			const b = Buffer.from(expected);
+			return a.length === b.length && crypto.timingSafeEqual(a, b);
+		}
+
+		const gitlabToken = headers['x-gitlab-token'];
+		if (typeof gitlabToken === 'string') {
+			const a = Buffer.from(gitlabToken);
+			const b = Buffer.from(raw.webhookSecret);
+			return a.length === b.length && crypto.timingSafeEqual(a, b);
+		}
+
+		return false;
+	}
+
+	public triggerDeploy(serviceId: string, trigger: DeploymentTrigger = 'manual'): DeploymentRecord {
+		const service = this.readServicesRaw().find((s) => s.id === serviceId);
+		if (!service) {
+			throw new Error(`Service "${serviceId}" not found`);
+		}
+		const project = this.readProjectsRaw().find((p) => p.id === service.projectId);
+		if (!project) {
+			throw new Error(`Parent project "${service.projectId}" not found`);
+		}
+
+		const record: DeploymentRecord = {
+			id: crypto.randomUUID(),
+			projectId: project.id,
+			serviceId: service.id,
+			status: 'queued',
+			trigger,
+			branch: service.kind === 'git' ? service.branch : undefined,
+			image: service.kind === 'image' ? service.image : undefined,
+			startedAt: new Date().toISOString(),
+		};
+
+		const list = this.readDeploymentsRaw();
+		list.unshift(record);
+		this.writeDeploymentsRaw(list);
+		this.activeDeployments.add(record.id);
+
+		void this.executeDeployment(project, service, record);
+		return record;
+	}
+
+	private appendLog(deploymentId: string, stream: 'stdout' | 'stderr' | 'system', line: string): void {
+		const ev: DeployLogEvent = {
+			deploymentId,
+			stream,
+			line,
+			timestamp: new Date().toISOString(),
+		};
+		const logPath = this.getDeployLogPath(deploymentId);
+		fs.mkdirSync(path.dirname(logPath), { recursive: true });
+		fs.appendFileSync(logPath, `${JSON.stringify(ev)}\n`, 'utf8');
+		this.logBus.emit('log', ev);
+	}
+
+	private updateDeploymentRecord(next: DeploymentRecord): void {
+		const list = this.readDeploymentsRaw();
+		const idx = list.findIndex((d) => d.id === next.id);
+		if (idx >= 0) {
+			list[idx] = next;
+		} else {
+			list.unshift(next);
+		}
+		this.writeDeploymentsRaw(list);
+	}
+
+	private updateServiceDeploymentState(serviceId: string, patch: Partial<StoredService>): void {
+		const list = this.readServicesRaw();
+		const idx = list.findIndex((s) => s.id === serviceId);
+		if (idx < 0) return;
+		list[idx] = {
+			...list[idx]!,
+			...patch,
+			updatedAt: new Date().toISOString(),
+		};
+		this.writeServicesRaw(list);
+	}
+
+	private runCommandStream(deploymentId: string, cmd: string, args: string[], options: { cwd: string; env?: NodeJS.ProcessEnv; redactTokens?: string[] }): Promise<void> {
+		return new Promise((resolve, reject) => {
+			const child = spawn(cmd, args, {
+				cwd: options.cwd,
+				env: options.env ?? process.env,
+				stdio: ['ignore', 'pipe', 'pipe'],
+				shell: false,
+			});
+
+			const sanitize = (text: string): string => {
+				let out = text;
+				for (const tok of options.redactTokens || []) {
+					if (tok && tok.length > 3) out = out.split(tok).join('***');
+				}
+				return out;
+			};
+
+			const wire = (stream: NodeJS.ReadableStream | null, kind: 'stdout' | 'stderr') => {
+				if (!stream) return;
+				let buf = '';
+				stream.on('data', (chunk: Buffer) => {
+					buf += chunk.toString('utf8');
+					const lines = buf.split(/\r?\n/);
+					buf = lines.pop() ?? '';
+					for (const line of lines) {
+						if (line.length > 0) this.appendLog(deploymentId, kind, sanitize(line));
+					}
+				});
+				stream.on('end', () => {
+					if (buf.trim().length > 0) this.appendLog(deploymentId, kind, sanitize(buf));
+				});
+			};
+
+			wire(child.stdout, 'stdout');
+			wire(child.stderr, 'stderr');
+
+			child.on('error', (err) => reject(err));
+			child.on('close', (code) => {
+				if (code === 0) resolve();
+				else reject(new Error(`${cmd} ${args[0] || ''} exited with code ${code}`));
+			});
+		});
+	}
+
+	private async syncGitRepository(
+		project: StoredProject,
+		service: StoredService,
+		deploymentId: string
+	): Promise<{ commitSha?: string; commitMessage?: string; commitAuthor?: string }> {
+		if (!service.repoUrl) throw new Error('Missing Git repository URL');
+		const repoDir = this.getServiceDir(project.id, service.id);
+		fs.mkdirSync(path.dirname(repoDir), { recursive: true });
+
+		const gitToken = service.encryptedGitToken ? this.vault.decrypt(service.encryptedGitToken) : undefined;
+		const redactTokens = gitToken ? [gitToken] : [];
+
+		const authHeaderArgs: string[] = [];
+		if (gitToken && /^https?:\/\//i.test(service.repoUrl)) {
+			const b64 = Buffer.from(`x-access-token:${gitToken}`, 'utf8').toString('base64');
+			authHeaderArgs.push('-c', `http.extraHeader=AUTHORIZATION: Basic ${b64}`);
+		}
+
+		const gitEnv: NodeJS.ProcessEnv = {
+			...process.env,
+			GIT_TERMINAL_PROMPT: '0',
+		};
+
+		const hasGitDir = fs.existsSync(path.join(repoDir, '.git'));
+		if (!hasGitDir) {
+			if (fs.existsSync(repoDir)) {
+				fs.rmSync(repoDir, { recursive: true, force: true });
+			}
+			this.appendLog(deploymentId, 'system', `Cloning ${service.repoUrl} (branch: ${service.branch})...`);
+			await this.runCommandStream(deploymentId, 'git', [...authHeaderArgs, 'clone', '--depth', '1', '--branch', service.branch, service.repoUrl, repoDir], {
+				cwd: path.dirname(repoDir),
+				env: gitEnv,
+				redactTokens,
+			});
+		} else {
+			this.appendLog(deploymentId, 'system', `Fetching latest changes from branch "${service.branch}"...`);
+			await this.runCommandStream(deploymentId, 'git', [...authHeaderArgs, 'fetch', '--depth', '1', 'origin', service.branch], { cwd: repoDir, env: gitEnv, redactTokens });
+			await this.runCommandStream(deploymentId, 'git', ['checkout', '-B', service.branch, 'FETCH_HEAD'], {
+				cwd: repoDir,
+				env: gitEnv,
+				redactTokens,
+			});
+			await this.runCommandStream(deploymentId, 'git', ['reset', '--hard', 'FETCH_HEAD'], {
+				cwd: repoDir,
+				env: gitEnv,
+				redactTokens,
+			});
+		}
+
+		try {
+			const { stdout } = await execFileAsync('git', ['log', '-1', '--pretty=format:%H%n%s%n%an'], { cwd: repoDir, timeout: 5000 });
+			const [sha, msg, author] = stdout.split('\n');
+			return {
+				commitSha: sha?.trim().slice(0, 12),
+				commitMessage: msg?.trim(),
+				commitAuthor: author?.trim(),
+			};
+		} catch {
+			return {};
+		}
+	}
+
+	private detectBuildStrategy(service: StoredService, workDir: string): { mode: 'compose' | 'dockerfile'; filePath: string } {
+		const composeCandidates = service.composeFile ? [service.composeFile] : ['compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'];
+		const dockerfileCandidates = service.dockerfilePath ? [service.dockerfilePath] : ['Dockerfile', 'dockerfile'];
+
+		if (service.buildMode === 'compose') {
+			const match = composeCandidates.find((f) => fs.existsSync(path.join(workDir, f)));
+			if (!match) throw new Error(`Compose file not found in ${workDir} (checked: ${composeCandidates.join(', ')})`);
+			return { mode: 'compose', filePath: path.join(workDir, match) };
+		}
+
+		if (service.buildMode === 'dockerfile') {
+			const match = dockerfileCandidates.find((f) => fs.existsSync(path.join(workDir, f)));
+			if (!match) throw new Error(`Dockerfile not found in ${workDir} (checked: ${dockerfileCandidates.join(', ')})`);
+			return { mode: 'dockerfile', filePath: path.join(workDir, match) };
+		}
+
+		const composeMatch = composeCandidates.find((f) => fs.existsSync(path.join(workDir, f)));
+		if (composeMatch) return { mode: 'compose', filePath: path.join(workDir, composeMatch) };
+
+		const dockerMatch = dockerfileCandidates.find((f) => fs.existsSync(path.join(workDir, f)));
+		if (dockerMatch) return { mode: 'dockerfile', filePath: path.join(workDir, dockerMatch) };
+
+		throw new Error('Auto-detect failed: no docker-compose.yml / compose.yml or Dockerfile found in service directory.');
+	}
+
+	private async executeDeployment(project: StoredProject, service: StoredService, record: DeploymentRecord): Promise<void> {
+		const startedMs = Date.now();
+		try {
+			// Step 1: Ensure the project's shared Docker bridge network exists
+			await this.docker.ensureNetwork(project.networkName, {
+				'xernerx.panel.project': project.id,
+				'xernerx.panel.project.slug': project.slug,
+			});
+			this.appendLog(record.id, 'system', `Shared project network ready: "${project.networkName}" (internal hostname: "${service.networkAlias}")`);
+
+			const runtimeEnv = this.envService.getPlainMap(service.id, 'runtime');
+			const buildEnv = this.envService.getPlainMap(service.id, 'build');
+			const commonLabels = {
+				'xernerx.panel.managed': 'true',
+				'xernerx.panel.project': project.id,
+				'xernerx.panel.project.slug': project.slug,
+				'xernerx.panel.service': service.id,
+				'xernerx.panel.service.slug': service.slug,
+			};
+
+			if (service.kind === 'image') {
+				if (!service.image) throw new Error('Docker image reference is missing');
+				record.detectedMode = 'image';
+				record.status = 'building';
+				this.updateDeploymentRecord(record);
+				this.updateServiceDeploymentState(service.id, { lastDeploymentId: record.id, lastDeploymentStatus: 'building' });
+
+				this.appendLog(record.id, 'system', `Injected ${Object.keys(runtimeEnv).length} runtime environment variable(s).`);
+
+				if (this.dryRunDocker) {
+					this.appendLog(record.id, 'system', `[dry-run] Pulling image ${service.image} via mock adapter...`);
+					await this.docker.pullImage(service.image);
+				} else {
+					this.appendLog(record.id, 'system', `Pulling Docker image ${service.image}...`);
+					await this.docker.pullImage(service.image);
+				}
+
+				record.status = 'deploying';
+				this.updateDeploymentRecord(record);
+				this.updateServiceDeploymentState(service.id, { lastDeploymentStatus: 'deploying' });
+
+				// Replace any previous container for this service
+				const existingContainers = await this.docker.listContainers(true);
+				for (const c of existingContainers) {
+					if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
+						this.appendLog(record.id, 'system', `Replacing previous container ${c.name} (${c.shortId})...`);
+						await this.docker.removeContainer(c.id, true);
+					}
+				}
+
+				const created = await this.docker.createAndStartContainer({
+					name: service.containerName,
+					image: service.image,
+					command: service.command,
+					env: runtimeEnv,
+					ports: service.ports,
+					volumes: service.volumes,
+					restartPolicy: service.restartPolicy,
+					networkName: project.networkName,
+					networkAliases: [service.networkAlias],
+					labels: commonLabels,
+				});
+				this.appendLog(record.id, 'system', `Container ${service.containerName} started (${created.id.slice(0, 12)}) on network ${project.networkName}.`);
+			} else {
+				// Git Repository service
+				record.status = 'cloning';
+				this.updateDeploymentRecord(record);
+				this.updateServiceDeploymentState(service.id, { lastDeploymentId: record.id, lastDeploymentStatus: 'cloning' });
+
+				const commit = await this.syncGitRepository(project, service, record.id);
+				record.commitSha = commit.commitSha;
+				record.commitMessage = commit.commitMessage;
+				record.commitAuthor = commit.commitAuthor;
+
+				const repoDir = this.getServiceDir(project.id, service.id);
+				const workDir = path.resolve(repoDir, service.rootDir || '.');
+				if (!workDir.startsWith(repoDir)) {
+					throw new Error('Invalid rootDir: escapes repository directory');
+				}
+
+				const strategy = this.detectBuildStrategy(service, workDir);
+				record.detectedMode = strategy.mode;
+				record.status = 'building';
+				this.updateDeploymentRecord(record);
+				this.updateServiceDeploymentState(service.id, {
+					lastDeploymentStatus: 'building',
+					lastCommitSha: commit.commitSha,
+					lastCommitMessage: commit.commitMessage,
+				});
+
+				// Write isolated `.env` file for this service deployment
+				const metaDir = this.getServiceMetaDir(project.id, service.id);
+				const envFilePath = path.join(metaDir, '.panel.env');
+				const envContent = `${this.envService.exportDotEnv(service.id, 'all')}\nXERNERX_PROJECT_NETWORK=${project.networkName}\n`;
+				fs.writeFileSync(envFilePath, envContent, { encoding: 'utf8', mode: 0o600 });
+
+				this.appendLog(record.id, 'system', `Detected build mode: ${strategy.mode} (${path.basename(strategy.filePath)})`);
+				this.appendLog(record.id, 'system', `Injected ${Object.keys(runtimeEnv).length} runtime and ${Object.keys(buildEnv).length} build environment variable(s).`);
+
+				if (this.dryRunDocker) {
+					this.appendLog(record.id, 'system', '[dry-run] Skipping real Docker build/up and registering container via adapter.');
+					await this.docker.createAndStartContainer({
+						name: service.containerName,
+						image: `xernerx-panel/${project.slug}-${service.slug}:${commit.commitSha || 'latest'}`,
+						env: runtimeEnv,
+						ports: service.ports,
+						volumes: service.volumes,
+						restartPolicy: service.restartPolicy,
+						networkName: project.networkName,
+						networkAliases: [service.networkAlias],
+						labels: commonLabels,
+					});
+				} else if (strategy.mode === 'compose') {
+					const composeProjectName = service.containerName;
+					const composeArgs = ['compose', '-p', composeProjectName, '-f', strategy.filePath, '--env-file', envFilePath, 'up', '-d', '--build', '--remove-orphans'];
+					this.appendLog(record.id, 'system', `Running docker ${composeArgs.join(' ')}`);
+					record.status = 'deploying';
+					this.updateDeploymentRecord(record);
+					await this.runCommandStream(record.id, 'docker', composeArgs, { cwd: workDir });
+
+					// Attach every container in the compose stack to the shared project network
+					const composeContainers = (await this.docker.listContainers(true)).filter((c) => c.labels['com.docker.compose.project'] === composeProjectName);
+					for (const c of composeContainers) {
+						const composeSvcName = c.labels['com.docker.compose.service'];
+						const aliases = [service.networkAlias, ...(composeSvcName ? [composeSvcName] : [])];
+						await this.docker.connectContainerToNetwork(project.networkName, c.id, aliases);
+						this.appendLog(record.id, 'system', `Attached compose container ${c.name} to shared network ${project.networkName}.`);
+					}
+				} else {
+					const imageTag = `xernerx-panel/${project.slug}-${service.slug}:${commit.commitSha || 'latest'}`;
+					const buildArgs: string[] = ['build', '-f', strategy.filePath, '-t', imageTag];
+					for (const [k, v] of Object.entries(buildEnv)) {
+						buildArgs.push('--build-arg', `${k}=${v}`);
+					}
+					buildArgs.push(workDir);
+
+					this.appendLog(record.id, 'system', `Building image ${imageTag}...`);
+					await this.runCommandStream(record.id, 'docker', buildArgs, {
+						cwd: workDir,
+						redactTokens: Object.values(buildEnv).filter((v) => v.length > 6),
+					});
+
+					record.status = 'deploying';
+					this.updateDeploymentRecord(record);
+
+					const existingContainers = await this.docker.listContainers(true);
+					for (const c of existingContainers) {
+						if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
+							this.appendLog(record.id, 'system', `Replacing previous container ${c.name} (${c.shortId})...`);
+							await this.docker.removeContainer(c.id, true);
+						}
+					}
+
+					const created = await this.docker.createAndStartContainer({
+						name: service.containerName,
+						image: imageTag,
+						env: runtimeEnv,
+						ports: service.ports,
+						volumes: service.volumes,
+						restartPolicy: service.restartPolicy,
+						networkName: project.networkName,
+						networkAliases: [service.networkAlias],
+						labels: commonLabels,
+					});
+					this.appendLog(record.id, 'system', `Container ${service.containerName} started (${created.id.slice(0, 12)}) on network ${project.networkName}.`);
+				}
+			}
+
+			record.status = 'running';
+			record.finishedAt = new Date().toISOString();
+			record.durationMs = Date.now() - startedMs;
+			this.updateDeploymentRecord(record);
+			this.updateServiceDeploymentState(service.id, {
+				lastDeploymentId: record.id,
+				lastDeploymentStatus: 'running',
+				lastCommitSha: record.commitSha,
+				lastCommitMessage: record.commitMessage,
+				lastDeployedAt: record.finishedAt,
+				envDirtySince: null,
+			});
+			this.appendLog(record.id, 'system', `Deployment succeeded in ${(record.durationMs / 1000).toFixed(1)}s.`);
+		} catch (err) {
+			record.status = 'failed';
+			record.error = err instanceof Error ? err.message : String(err);
+			record.finishedAt = new Date().toISOString();
+			record.durationMs = Date.now() - startedMs;
+			this.updateDeploymentRecord(record);
+			this.updateServiceDeploymentState(service.id, {
+				lastDeploymentId: record.id,
+				lastDeploymentStatus: 'failed',
+			});
+			this.appendLog(record.id, 'stderr', `Deployment failed: ${record.error}`);
+		} finally {
+			this.activeDeployments.delete(record.id);
+			this.logBus.emit('done', record);
+		}
+	}
+}

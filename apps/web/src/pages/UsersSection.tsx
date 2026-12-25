@@ -1,0 +1,447 @@
+/** @format */
+
+import React, { useEffect, useState } from 'react';
+import { Cloud, FolderKanban, Plus, Shield, ShieldCheck, Trash2, UserCheck, Users } from 'lucide-react';
+import { getDefaultPermissionsForRole, type PanelPermissionKey, type PanelPermissions, type PanelRole, type PanelUser, type PulseAccessEntry } from '@xernerx/panel-shared';
+import { Badge, Button, Input, Modal, Toggle } from '../components/suite/primitives';
+import { apiFetch } from '../lib/api';
+
+const PERMISSION_LABELS: Array<{ key: PanelPermissionKey; label: string; desc: string }> = [
+	{ key: 'manageContainers', label: 'Start / Stop Services', desc: 'Start, stop, and restart service containers' },
+	{ key: 'viewLogs', label: 'View Live Logs', desc: 'Inspect and stream build and container logs' },
+	{ key: 'manageProjects', label: 'Manage Projects & Services', desc: 'Create, edit, deploy, and delete allowed projects' },
+	{ key: 'manageEnv', label: 'Environment Variables', desc: 'View, reveal, import, and edit encrypted env vars' },
+	{ key: 'manageFiles', label: 'File Browser (Write)', desc: 'Create, edit, upload, rename, and delete service files' },
+	{ key: 'manageSettings', label: 'Server & Pulse Settings', desc: 'Change server name, Cloudflare domain, and Pulse links' },
+	{ key: 'manageUsers', label: 'Manage Users & Access', desc: 'Modify server admins and local users' },
+];
+
+export function UsersSection({ currentUser, notify }: { currentUser: PanelUser; notify: (type: 'ok' | 'err', text: string) => void }) {
+	const [users, setUsers] = useState<PanelUser[]>([]);
+	const [userProjects, setUserProjects] = useState<Record<string, Array<{ id: string; name: string }>>>({});
+	const [pulseAccess, setPulseAccess] = useState<PulseAccessEntry[]>([]);
+	const [loading, setLoading] = useState(true);
+
+	// Grant Pulse Admin inline input
+	const [newPulseAdmin, setNewPulseAdmin] = useState('');
+	const [updatingPulse, setUpdatingPulse] = useState<string | null>(null);
+
+	// Local user creation/editing (only for local-mode servers)
+	const [showAddLocal, setShowAddLocal] = useState(false);
+	const [editingUser, setEditingUser] = useState<PanelUser | null>(null);
+	const [username, setUsername] = useState('');
+	const [displayName, setDisplayName] = useState('');
+	const [password, setPassword] = useState('');
+	const [role, setRole] = useState<'admin' | 'operator' | 'viewer'>('operator');
+	const [perms, setPerms] = useState<PanelPermissions>(getDefaultPermissionsForRole('operator'));
+	const [busy, setBusy] = useState(false);
+
+	const notifyParentShares = (sharedPulseUsernames?: string[]) => {
+		if (!sharedPulseUsernames) return;
+		try {
+			window.parent?.postMessage({ type: 'xernerx-panel:shares', sharedWithUsernames: sharedPulseUsernames }, '*');
+		} catch {
+			// ignore
+		}
+	};
+
+	const load = async () => {
+		setLoading(true);
+		try {
+			const res = await apiFetch<{
+				users: PanelUser[];
+				userProjects?: Record<string, Array<{ id: string; name: string }>>;
+				pulseAccess?: PulseAccessEntry[];
+				sharedPulseUsernames?: string[];
+			}>('/api/v1/users');
+			setUsers(res.users);
+			setUserProjects(res.userProjects ?? {});
+			setPulseAccess(res.pulseAccess ?? []);
+			notifyParentShares(res.sharedPulseUsernames);
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Failed to load access list');
+		} finally {
+			setLoading(false);
+		}
+	};
+
+	useEffect(() => {
+		void load();
+	}, []);
+
+	const handleTogglePulseAdmin = async (targetUsername: string, nextIsAdmin: boolean) => {
+		setUpdatingPulse(targetUsername);
+		try {
+			const res = await apiFetch<{ pulseAccess: PulseAccessEntry[]; sharedPulseUsernames: string[] }>('/api/v1/users/pulse-access', {
+				method: 'PUT',
+				body: JSON.stringify({ username: targetUsername, isAdmin: nextIsAdmin }),
+			});
+			setPulseAccess(res.pulseAccess);
+			notifyParentShares(res.sharedPulseUsernames);
+			notify('ok', nextIsAdmin ? `@${targetUsername} is now Server Admin (entire server)` : `Removed Server Admin from @${targetUsername}`);
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Failed to update admin status');
+		} finally {
+			setUpdatingPulse(null);
+		}
+	};
+
+	const handleAddPulseAdmin = async (e: React.FormEvent) => {
+		e.preventDefault();
+		const clean = newPulseAdmin.trim().replace(/^@/, '').toLowerCase();
+		if (!clean) return;
+		await handleTogglePulseAdmin(clean, true);
+		setNewPulseAdmin('');
+	};
+
+	const handleRemovePulseAccess = async (targetUsername: string) => {
+		if (!window.confirm(`Revoke all access for @${targetUsername} on this server?`)) return;
+		setUpdatingPulse(targetUsername);
+		try {
+			const res = await apiFetch<{ pulseAccess: PulseAccessEntry[]; sharedPulseUsernames: string[] }>(`/api/v1/users/pulse-access/${encodeURIComponent(targetUsername)}`, {
+				method: 'DELETE',
+			});
+			setPulseAccess(res.pulseAccess);
+			notifyParentShares(res.sharedPulseUsernames);
+			notify('ok', `Revoked access for @${targetUsername}`);
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Failed to revoke access');
+		} finally {
+			setUpdatingPulse(null);
+		}
+	};
+
+	const handleToggleLocalAdmin = async (u: PanelUser, nextIsAdmin: boolean) => {
+		try {
+			const nextRole: 'admin' | 'operator' = nextIsAdmin ? 'admin' : 'operator';
+			await apiFetch(`/api/v1/users/${u.id}`, {
+				method: 'PATCH',
+				body: JSON.stringify({ role: nextRole, permissions: getDefaultPermissionsForRole(nextRole) }),
+			});
+			await load();
+			notify('ok', nextIsAdmin ? `${u.username} is now Server Admin` : `Removed Server Admin from ${u.username}`);
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Update failed');
+		}
+	};
+
+	const handleRolePreset = (nextRole: 'admin' | 'operator' | 'viewer') => {
+		setRole(nextRole);
+		setPerms(getDefaultPermissionsForRole(nextRole));
+	};
+
+	const handleCreateLocal = async (e: React.FormEvent) => {
+		e.preventDefault();
+		setBusy(true);
+		try {
+			await apiFetch('/api/v1/users', {
+				method: 'POST',
+				body: JSON.stringify({
+					username: username.trim(),
+					displayName: displayName.trim() || username.trim(),
+					authType: 'local',
+					password,
+					role,
+					permissions: perms,
+				}),
+			});
+			setShowAddLocal(false);
+			setUsername('');
+			setDisplayName('');
+			setPassword('');
+			await load();
+			notify('ok', `Local user "${username.trim()}" created`);
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Failed to create user');
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	const handleSaveEdit = async () => {
+		if (!editingUser) return;
+		setBusy(true);
+		try {
+			await apiFetch(`/api/v1/users/${editingUser.id}`, {
+				method: 'PATCH',
+				body: JSON.stringify({
+					displayName: editingUser.displayName,
+					role: editingUser.role === 'owner' ? undefined : editingUser.role,
+					permissions: editingUser.permissions,
+				}),
+			});
+			setEditingUser(null);
+			await load();
+			notify('ok', `Updated permissions for ${editingUser.username}`);
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Update failed');
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	const handleDeleteLocal = async (u: PanelUser) => {
+		if (!window.confirm(`Delete local user "${u.username}"?`)) return;
+		try {
+			await apiFetch(`/api/v1/users/${u.id}`, { method: 'DELETE' });
+			await load();
+			notify('ok', `Removed user "${u.username}"`);
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Delete failed');
+		}
+	};
+
+	const roleBadgeVariant = (r: PanelRole) => (r === 'owner' ? 'accent' : r === 'admin' ? 'green' : r === 'operator' ? 'orange' : 'muted');
+
+	return (
+		<div className="max-w-3xl space-y-5">
+			{/* Top bar: grant Pulse admin + optional local user creation */}
+			<div className="flex flex-wrap items-center justify-between gap-3">
+				<form onSubmit={handleAddPulseAdmin} className="flex flex-1 min-w-[240px] max-w-md items-center gap-2">
+					<Input
+						value={newPulseAdmin}
+						onChange={(e) => setNewPulseAdmin(e.target.value)}
+						placeholder="Grant Pulse username full server admin..."
+						className="h-9 text-xs"
+					/>
+					<Button type="submit" size="sm" disabled={!newPulseAdmin.trim()}>
+						<Plus className="h-3.5 w-3.5" /> Add Admin
+					</Button>
+				</form>
+				{currentUser.authType === 'local' && (
+					<Button size="sm" variant="secondary" onClick={() => setShowAddLocal(true)}>
+						<Plus className="h-3.5 w-3.5" /> Add Local User
+					</Button>
+				)}
+			</div>
+
+			<div className="divide-y divide-(--border)/10">
+				{loading ? (
+					<div className="py-10 text-center text-xs text-(--text-muted)">Loading users...</div>
+				) : (
+					<>
+						{/* Enrolled Owner & Local Users */}
+						{users.map((u) => {
+							const isFullServer = u.role === 'owner' || u.role === 'admin';
+							const visibleProjects = userProjects[u.id] ?? [];
+							return (
+								<div key={u.id} className="flex flex-wrap items-center justify-between gap-3 py-3.5 px-2 -mx-2 rounded-2xl transition hover:bg-(--foreground)/30">
+									<div className="min-w-0 flex-1 space-y-1">
+										<div className="flex flex-wrap items-center gap-2">
+											<span className="text-sm font-bold text-(--text)">{u.displayName || u.username}</span>
+											<span className="font-mono text-xs text-(--text-muted)">@{u.username}</span>
+											<Badge variant={roleBadgeVariant(u.role)}>{u.role}</Badge>
+											<Badge variant="muted">
+												{u.authType === 'pulse' ? <Cloud className="h-3 w-3" /> : <Shield className="h-3 w-3" />}
+												{u.authType === 'pulse' ? 'Pulse' : 'Local'}
+											</Badge>
+											{u.id === currentUser.id && <Badge variant="green">You</Badge>}
+										</div>
+										<div className="flex flex-wrap items-center gap-1.5 text-xs text-(--text-muted)">
+											{isFullServer ? (
+												<span className="inline-flex items-center gap-1 text-(--accent)">
+													<ShieldCheck className="h-3.5 w-3.5" /> Entire server (all projects &amp; settings)
+												</span>
+											) : visibleProjects.length > 0 ? (
+												<>
+													<FolderKanban className="h-3.5 w-3.5 text-(--text-muted)" />
+													<span>Can see:</span>
+													{visibleProjects.map((p) => (
+														<span key={p.id} className="font-mono text-(--text)">
+															{p.name}
+														</span>
+													))}
+												</>
+											) : (
+												<span>No projects assigned</span>
+											)}
+										</div>
+									</div>
+
+									<div className="flex items-center gap-2">
+										{u.role !== 'owner' && u.authType === 'local' && (
+											<>
+												<button
+													type="button"
+													onClick={() => void handleToggleLocalAdmin(u, u.role !== 'admin')}
+													className={`cursor-pointer rounded-full border px-3 py-1 text-[11px] font-semibold transition ${
+														u.role === 'admin'
+															? 'border-[var(--accent-green)]/40 bg-[var(--accent-green)]/12 text-[var(--accent-green)]'
+															: 'border-(--border)/15 text-(--text-muted) hover:border-(--accent)/40 hover:text-(--text)'
+													}`}
+												>
+													{u.role === 'admin' ? 'Admin: On' : 'Make Admin'}
+												</button>
+												<Button size="sm" variant="ghost" onClick={() => setEditingUser({ ...u })}>
+													<UserCheck className="h-3.5 w-3.5" />
+												</Button>
+												{u.id !== currentUser.id && (
+													<Button size="sm" variant="ghost" onClick={() => void handleDeleteLocal(u)}>
+														<Trash2 className="h-3.5 w-3.5 text-[var(--accent-red)]" />
+													</Button>
+												)}
+											</>
+										)}
+									</div>
+								</div>
+							);
+						})}
+
+						{/* Pulse Users with Project or Admin Access (never locally fabricated accounts) */}
+						{pulseAccess.map((entry) => {
+							const busyItem = updatingPulse === entry.username;
+							return (
+								<div
+									key={`pulse:${entry.username}`}
+									className="flex flex-wrap items-center justify-between gap-3 py-3.5 px-2 -mx-2 rounded-2xl transition hover:bg-(--foreground)/30"
+								>
+									<div className="min-w-0 flex-1 space-y-1">
+										<div className="flex flex-wrap items-center gap-2">
+											<span className="text-sm font-bold text-(--text) font-mono">@{entry.username}</span>
+											<Badge variant={entry.isAdmin ? 'green' : 'muted'}>{entry.isAdmin ? 'admin' : 'project access'}</Badge>
+											<Badge variant="muted">
+												<Cloud className="h-3 w-3" /> Pulse
+											</Badge>
+										</div>
+										<div className="flex flex-wrap items-center gap-1.5 text-xs text-(--text-muted)">
+											{entry.isAdmin ? (
+												<span className="inline-flex items-center gap-1 text-(--accent)">
+													<ShieldCheck className="h-3.5 w-3.5" /> Entire server (all projects &amp; settings)
+												</span>
+											) : entry.projects.length > 0 ? (
+												<>
+													<FolderKanban className="h-3.5 w-3.5 text-(--text-muted)" />
+													<span>Can see:</span>
+													{entry.projects.map((p, i) => (
+														<span key={p.id} className="font-mono text-(--text)">
+															{p.name}
+															{i < entry.projects.length - 1 ? ',' : ''}
+														</span>
+													))}
+												</>
+											) : (
+												<span>No projects assigned</span>
+											)}
+										</div>
+									</div>
+
+									<div className="flex items-center gap-2">
+										<button
+											type="button"
+											disabled={busyItem}
+											onClick={() => void handleTogglePulseAdmin(entry.username, !entry.isAdmin)}
+											className={`cursor-pointer rounded-full border px-3 py-1 text-[11px] font-semibold transition disabled:opacity-45 ${
+												entry.isAdmin
+													? 'border-[var(--accent-green)]/40 bg-[var(--accent-green)]/12 text-[var(--accent-green)]'
+													: 'border-(--border)/15 text-(--text-muted) hover:border-(--accent)/40 hover:text-(--text)'
+											}`}
+										>
+											{entry.isAdmin ? 'Admin: On' : 'Make Admin'}
+										</button>
+										<Button size="sm" variant="ghost" disabled={busyItem} title="Revoke access" onClick={() => void handleRemovePulseAccess(entry.username)}>
+											<Trash2 className="h-3.5 w-3.5 text-[var(--accent-red)]" />
+										</Button>
+									</div>
+								</div>
+							);
+						})}
+					</>
+				)}
+			</div>
+
+			{/* Add Local User Modal */}
+			<Modal open={showAddLocal} onClose={() => setShowAddLocal(false)} title="Add Local User" subtitle="Grant direct local access to this Panel node." maxWidth="max-w-xl">
+				<form onSubmit={handleCreateLocal} className="space-y-4 max-h-[75vh] overflow-y-auto pr-1">
+					<div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+						<Input required autoFocus value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Username" />
+						<Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="Display name" />
+					</div>
+
+					<Input required type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password (min 4 chars)" />
+
+					<div className="space-y-1.5">
+						<label className="text-xs font-semibold text-(--text-muted)">Role Preset</label>
+						<div className="grid grid-cols-3 gap-2">
+							{(['admin', 'operator', 'viewer'] as const).map((r) => (
+								<button
+									key={r}
+									type="button"
+									onClick={() => handleRolePreset(r)}
+									className={`cursor-pointer rounded-xl border py-2 text-xs font-semibold capitalize transition ${
+										role === r ? 'border-(--accent) bg-(--accent)/15 text-(--accent)' : 'border-(--border)/15 text-(--text-muted)'
+									}`}
+								>
+									{r}
+								</button>
+							))}
+						</div>
+					</div>
+
+					<div className="space-y-2">
+						<div className="text-xs font-semibold text-(--text-muted) flex items-center gap-1.5">
+							<Users className="h-3.5 w-3.5" /> Permissions
+						</div>
+						{PERMISSION_LABELS.map((p) => (
+							<Toggle key={p.key} checked={perms[p.key]} onChange={(next) => setPerms((prev) => ({ ...prev, [p.key]: next }))} label={p.label} description={p.desc} />
+						))}
+					</div>
+
+					<div className="flex justify-end gap-2 pt-2">
+						<Button variant="ghost" onClick={() => setShowAddLocal(false)}>
+							Cancel
+						</Button>
+						<Button type="submit" loading={busy}>
+							Create Local User
+						</Button>
+					</div>
+				</form>
+			</Modal>
+
+			{/* Edit Local User Permissions Modal */}
+			<Modal open={Boolean(editingUser)} onClose={() => setEditingUser(null)} title={editingUser ? `Edit Permissions — ${editingUser.username}` : ''} maxWidth="max-w-xl">
+				{editingUser && (
+					<div className="space-y-3 max-h-[75vh] overflow-y-auto pr-1">
+						<div className="grid grid-cols-3 gap-2">
+							{(['admin', 'operator', 'viewer'] as const).map((r) => (
+								<button
+									key={r}
+									type="button"
+									onClick={() => setEditingUser({ ...editingUser, role: r, permissions: getDefaultPermissionsForRole(r) })}
+									className={`cursor-pointer rounded-xl border py-2 text-xs font-semibold capitalize ${
+										editingUser.role === r ? 'border-(--accent) bg-(--accent)/15 text-(--accent)' : 'border-(--border)/15 text-(--text-muted)'
+									}`}
+								>
+									{r}
+								</button>
+							))}
+						</div>
+						<div className="space-y-2">
+							{PERMISSION_LABELS.map((p) => (
+								<Toggle
+									key={p.key}
+									checked={editingUser.permissions[p.key]}
+									onChange={(next) =>
+										setEditingUser({
+											...editingUser,
+											permissions: { ...editingUser.permissions, [p.key]: next },
+										})
+									}
+									label={p.label}
+									description={p.desc}
+								/>
+							))}
+						</div>
+						<div className="flex justify-end gap-2 pt-2">
+							<Button variant="ghost" onClick={() => setEditingUser(null)}>
+								Cancel
+							</Button>
+							<Button loading={busy} onClick={() => void handleSaveEdit()}>
+								Save Changes
+							</Button>
+						</div>
+					</div>
+				)}
+			</Modal>
+		</div>
+	);
+}
