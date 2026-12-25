@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { getClientIp, getSessionCookieOptions, isHttpsRequest, SlidingWindowRateLimiter } from '../auth/security.js';
 import { SESSION_COOKIE_NAME, type PanelAuthService } from '../auth/service.js';
 
 const LoginSchema = z.object({
@@ -9,10 +10,11 @@ const LoginSchema = z.object({
 
 const ChangePasswordSchema = z.object({
 	currentPassword: z.string().min(1),
-	newPassword: z.string().min(4, 'New password must be at least 4 characters').max(128),
+	newPassword: z.string().min(8, 'New password must be at least 8 characters').max(128),
 });
 
 export async function registerAuthRoutes(app: FastifyInstance, auth: PanelAuthService): Promise<void> {
+	const loginRateLimiter = new SlidingWindowRateLimiter(10, 15 * 60_000);
 	app.get('/api/v1/auth/status', async (req) => {
 		const setupCompleted = auth.isSetupCompleted();
 		const hasOwner = auth.hasOwner();
@@ -47,6 +49,12 @@ export async function registerAuthRoutes(app: FastifyInstance, auth: PanelAuthSe
 		if (!auth.isSetupCompleted()) {
 			return reply.code(400).send({ error: 'Setup required before login', setupRequired: true });
 		}
+		const ip = getClientIp(req);
+		const limit = loginRateLimiter.consume(ip);
+		if (!limit.allowed) {
+			reply.header('Retry-After', String(limit.retryAfterSec));
+			return reply.code(429).send({ error: `Too many login attempts. Try again in ${limit.retryAfterSec}s.` });
+		}
 		const parsed = LoginSchema.safeParse(req.body);
 		if (!parsed.success) {
 			return reply.code(400).send({ error: parsed.error.issues[0]?.message || 'Username and password are required' });
@@ -55,13 +63,9 @@ export async function registerAuthRoutes(app: FastifyInstance, auth: PanelAuthSe
 		if (!result.ok) {
 			return reply.code(401).send({ error: result.error });
 		}
+		loginRateLimiter.reset(ip);
 		const token = await auth.issueUserToken(result.user);
-		reply.setCookie(SESSION_COOKIE_NAME, token, {
-			path: '/',
-			httpOnly: true,
-			sameSite: 'lax',
-			maxAge: 7 * 24 * 60 * 60,
-		});
+		reply.setCookie(SESSION_COOKIE_NAME, token, getSessionCookieOptions(req));
 		return { ok: true, token, user: result.user };
 	});
 
@@ -78,17 +82,12 @@ export async function registerAuthRoutes(app: FastifyInstance, auth: PanelAuthSe
 			return reply.code(401).send({ error: result.error });
 		}
 		const token = await auth.issueUserToken(result.user);
-		reply.setCookie(SESSION_COOKIE_NAME, token, {
-			path: '/',
-			httpOnly: true,
-			sameSite: 'lax',
-			maxAge: 7 * 24 * 60 * 60,
-		});
+		reply.setCookie(SESSION_COOKIE_NAME, token, getSessionCookieOptions(req));
 		return { ok: true, token, user: result.user };
 	});
 
-	app.post('/api/v1/auth/logout', async (_req, reply) => {
-		reply.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+	app.post('/api/v1/auth/logout', async (req, reply) => {
+		reply.clearCookie(SESSION_COOKIE_NAME, { path: '/', secure: isHttpsRequest(req) });
 		return { ok: true };
 	});
 

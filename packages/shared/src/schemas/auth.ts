@@ -80,7 +80,7 @@ export const CreateUserInputSchema = z.object({
 		.regex(/^[a-zA-Z0-9._-]+$/, 'Username may only contain letters, numbers, ., _, or -'),
 	displayName: z.string().trim().max(100).optional(),
 	authType: z.enum(['local', 'pulse']).default('local'),
-	password: z.string().min(4, 'Password must be at least 4 characters').max(128).optional(),
+	password: z.string().min(8, 'Password must be at least 8 characters').max(128).optional(),
 	pulseApiBaseUrl: z.string().url().optional(),
 	role: z.enum(['admin', 'operator', 'viewer']).default('operator'),
 	permissions: PanelPermissionsSchema.partial().optional(),
@@ -91,7 +91,7 @@ export const UpdateUserInputSchema = z.object({
 	displayName: z.string().trim().max(100).optional(),
 	role: z.enum(['admin', 'operator', 'viewer']).optional(),
 	permissions: PanelPermissionsSchema.partial().optional(),
-	password: z.string().min(4).max(128).optional(),
+	password: z.string().min(8, 'Password must be at least 8 characters').max(128).optional(),
 });
 export type UpdateUserInput = z.infer<typeof UpdateUserInputSchema>;
 

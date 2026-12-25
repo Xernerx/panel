@@ -1,23 +1,50 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { PanelUser } from '@xernerx/panel-shared';
 import type { PanelAuthService } from '../auth/service.js';
 import type { DockerAdapter } from '../docker/adapter.js';
+import type { GitDeployEngine } from '../git/engine.js';
 
-export async function registerContainerRoutes(app: FastifyInstance, auth: PanelAuthService, docker: DockerAdapter): Promise<void> {
+async function checkContainerAccess(user: PanelUser, containerId: string, docker: DockerAdapter, gitEngine: GitDeployEngine): Promise<'ok' | 'not_found' | 'forbidden'> {
+	if (user.role === 'owner' || user.role === 'admin') return 'ok';
+	const list = await docker.listContainers(true);
+	const found = list.find((c) => c.id === containerId || c.shortId === containerId || c.name === containerId || c.id.startsWith(containerId));
+	if (!found) return 'not_found';
+	return gitEngine.canUserAccessContainer(user, found) ? 'ok' : 'forbidden';
+}
+
+async function requireContainerAccess(user: PanelUser, containerId: string, docker: DockerAdapter, gitEngine: GitDeployEngine, reply: FastifyReply): Promise<boolean> {
+	const res = await checkContainerAccess(user, containerId, docker, gitEngine);
+	if (res === 'ok') return true;
+	if (res === 'not_found') {
+		reply.code(404).send({ error: 'Container not found' });
+		return false;
+	}
+	reply.code(403).send({ error: 'No access to this project' });
+	return false;
+}
+
+export async function registerContainerRoutes(app: FastifyInstance, auth: PanelAuthService, docker: DockerAdapter, gitEngine: GitDeployEngine): Promise<void> {
 	app.get('/api/v1/containers', async (req, reply) => {
-		if (!(await auth.requireAuth(req, reply))) return;
+		const user = await auth.requireAuth(req, reply);
+		if (!user) return;
 		const query = req.query as { all?: string } | undefined;
 		try {
 			const containers = await docker.listContainers(query?.all !== 'false');
-			return { containers };
+			if (user.role === 'owner' || user.role === 'admin') {
+				return { containers };
+			}
+			return { containers: containers.filter((c) => gitEngine.canUserAccessContainer(user, c)) };
 		} catch (err) {
 			return reply.code(503).send({ error: err instanceof Error ? err.message : 'Docker unavailable', containers: [] });
 		}
 	});
 
 	app.get('/api/v1/containers/:id', async (req, reply) => {
-		if (!(await auth.requireAuth(req, reply))) return;
+		const user = await auth.requireAuth(req, reply);
+		if (!user) return;
 		const { id } = req.params as { id: string };
 		try {
+			if (!(await requireContainerAccess(user, id, docker, gitEngine, reply))) return;
 			const detail = await docker.inspectContainer(id);
 			return { container: detail };
 		} catch (err) {
@@ -26,9 +53,11 @@ export async function registerContainerRoutes(app: FastifyInstance, auth: PanelA
 	});
 
 	app.post('/api/v1/containers/:id/start', async (req, reply) => {
-		if (!(await auth.requirePermission(req, reply, 'manageContainers'))) return;
+		const user = await auth.requirePermission(req, reply, 'manageContainers');
+		if (!user) return;
 		const { id } = req.params as { id: string };
 		try {
+			if (!(await requireContainerAccess(user, id, docker, gitEngine, reply))) return;
 			await docker.startContainer(id);
 			return { ok: true };
 		} catch (err) {
@@ -37,9 +66,11 @@ export async function registerContainerRoutes(app: FastifyInstance, auth: PanelA
 	});
 
 	app.post('/api/v1/containers/:id/stop', async (req, reply) => {
-		if (!(await auth.requirePermission(req, reply, 'manageContainers'))) return;
+		const user = await auth.requirePermission(req, reply, 'manageContainers');
+		if (!user) return;
 		const { id } = req.params as { id: string };
 		try {
+			if (!(await requireContainerAccess(user, id, docker, gitEngine, reply))) return;
 			await docker.stopContainer(id);
 			return { ok: true };
 		} catch (err) {
@@ -48,9 +79,11 @@ export async function registerContainerRoutes(app: FastifyInstance, auth: PanelA
 	});
 
 	app.post('/api/v1/containers/:id/restart', async (req, reply) => {
-		if (!(await auth.requirePermission(req, reply, 'manageContainers'))) return;
+		const user = await auth.requirePermission(req, reply, 'manageContainers');
+		if (!user) return;
 		const { id } = req.params as { id: string };
 		try {
+			if (!(await requireContainerAccess(user, id, docker, gitEngine, reply))) return;
 			await docker.restartContainer(id);
 			return { ok: true };
 		} catch (err) {
@@ -59,9 +92,11 @@ export async function registerContainerRoutes(app: FastifyInstance, auth: PanelA
 	});
 
 	app.post('/api/v1/containers/:id/kill', async (req, reply) => {
-		if (!(await auth.requirePermission(req, reply, 'manageContainers'))) return;
+		const user = await auth.requirePermission(req, reply, 'manageContainers');
+		if (!user) return;
 		const { id } = req.params as { id: string };
 		try {
+			if (!(await requireContainerAccess(user, id, docker, gitEngine, reply))) return;
 			await docker.killContainer(id);
 			return { ok: true };
 		} catch (err) {
@@ -70,10 +105,12 @@ export async function registerContainerRoutes(app: FastifyInstance, auth: PanelA
 	});
 
 	app.delete('/api/v1/containers/:id', async (req, reply) => {
-		if (!(await auth.requirePermission(req, reply, 'manageContainers'))) return;
+		const user = await auth.requirePermission(req, reply, 'manageContainers');
+		if (!user) return;
 		const { id } = req.params as { id: string };
 		const query = req.query as { force?: string } | undefined;
 		try {
+			if (!(await requireContainerAccess(user, id, docker, gitEngine, reply))) return;
 			await docker.removeContainer(id, query?.force === 'true');
 			return { ok: true };
 		} catch (err) {
@@ -82,10 +119,12 @@ export async function registerContainerRoutes(app: FastifyInstance, auth: PanelA
 	});
 
 	app.get('/api/v1/containers/:id/logs', async (req, reply) => {
-		if (!(await auth.requirePermission(req, reply, 'viewLogs'))) return;
+		const user = await auth.requirePermission(req, reply, 'viewLogs');
+		if (!user) return;
 		const { id } = req.params as { id: string };
 		const query = req.query as { tail?: string; timestamps?: string } | undefined;
 		try {
+			if (!(await requireContainerAccess(user, id, docker, gitEngine, reply))) return;
 			const logs = await docker.getContainerLogs(id, {
 				tail: query?.tail ? Number(query.tail) : 200,
 				timestamps: query?.timestamps !== 'false',
@@ -97,9 +136,11 @@ export async function registerContainerRoutes(app: FastifyInstance, auth: PanelA
 	});
 
 	app.get('/api/v1/containers/:id/stats', async (req, reply) => {
-		if (!(await auth.requireAuth(req, reply))) return;
+		const user = await auth.requireAuth(req, reply);
+		if (!user) return;
 		const { id } = req.params as { id: string };
 		try {
+			if (!(await requireContainerAccess(user, id, docker, gitEngine, reply))) return;
 			const stats = await docker.getContainerStats(id);
 			return { stats };
 		} catch (err) {
@@ -115,6 +156,11 @@ export async function registerContainerRoutes(app: FastifyInstance, auth: PanelA
 			return;
 		}
 		const { id } = req.params as { id: string };
+		const access = await checkContainerAccess(user, id, docker, gitEngine).catch(() => 'not_found' as const);
+		if (access !== 'ok') {
+			socket.close(access === 'forbidden' ? 4003 : 4004, access === 'forbidden' ? 'Forbidden' : 'Not found');
+			return;
+		}
 		const query = req.query as { tail?: string } | undefined;
 		try {
 			const handle = await docker.streamContainerLogs(
@@ -147,6 +193,11 @@ export async function registerContainerRoutes(app: FastifyInstance, auth: PanelA
 			return;
 		}
 		const { id } = req.params as { id: string };
+		const access = await checkContainerAccess(user, id, docker, gitEngine).catch(() => 'not_found' as const);
+		if (access !== 'ok') {
+			socket.close(access === 'forbidden' ? 4003 : 4004, access === 'forbidden' ? 'Forbidden' : 'Not found');
+			return;
+		}
 		try {
 			const handle = await docker.streamContainerStats(
 				id,

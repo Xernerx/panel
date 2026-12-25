@@ -40,6 +40,7 @@ import { FileBrowser } from '../components/FileBrowser';
 import { LiveLogViewer } from '../components/LiveLogViewer';
 import { Button, Input, Modal, Toggle } from '../components/suite/primitives';
 import { apiFetch } from '../lib/api';
+import { postMessageToPulseParent } from '../lib/embed';
 
 function StatusDot({ status, showLabel = false }: { status?: string; showLabel?: boolean }) {
 	const isBusy = status === 'building' || status === 'cloning' || status === 'deploying' || status === 'queued';
@@ -224,11 +225,7 @@ export function ProjectsSection({
 
 	const notifyParentShares = (sharedPulseUsernames?: string[]) => {
 		if (!sharedPulseUsernames) return;
-		try {
-			window.parent?.postMessage({ type: 'xernerx-panel:shares', sharedWithUsernames: sharedPulseUsernames }, '*');
-		} catch {
-			// ignore
-		}
+		postMessageToPulseParent({ type: 'xernerx-panel:shares', sharedWithUsernames: sharedPulseUsernames });
 	};
 
 	const loadAll = async () => {

@@ -315,4 +315,222 @@ describe('Xernerx Panel Daemon', () => {
 		});
 		expect(badWebhook.statusCode).toBe(401);
 	});
+
+	it('enforces per-project ACLs across services, env, files, containers, blocks secret files, and hardens auth/cookies/rate-limits', async () => {
+		const dataDir = makeTempDir('xernerx-panel-sec-');
+		const mountDir = makeTempDir('xernerx-panel-mount-');
+		fs.writeFileSync(path.join(mountDir, '.panel.env'), 'SECRET=1\n');
+		fs.writeFileSync(path.join(mountDir, 'users.json'), '[]');
+		fs.writeFileSync(path.join(mountDir, 'pulse-link.json'), '{}');
+		fs.writeFileSync(path.join(mountDir, 'panel-services.json'), '[]');
+		fs.writeFileSync(path.join(mountDir, 'panel-projects.json'), '[]');
+
+		const mockDocker = new MockDockerAdapter();
+		const panel = await createPanelServer({
+			config: {
+				dataDir,
+				mountRoots: [{ id: 'mount:0:host', label: 'Host', absPath: mountDir }],
+				autoPulseHeadless: false,
+				logger: false,
+			},
+			dockerAdapter: mockDocker,
+			dryRunDocker: true,
+		});
+		servers.push(panel);
+
+		// 1. Rate-limiting on /api/v1/setup/verify-ssh (5 bad attempts -> 6th returns 429)
+		for (let i = 0; i < 5; i += 1) {
+			const bad = await panel.app.inject({
+				method: 'POST',
+				url: '/api/v1/setup/verify-ssh',
+				headers: { 'x-forwarded-for': '203.0.113.10' },
+				payload: { username: 'root', password: 'wrong-password' },
+			});
+			expect(bad.statusCode).toBe(401);
+		}
+		const throttledSsh = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/setup/verify-ssh',
+			headers: { 'x-forwarded-for': '203.0.113.10' },
+			payload: { username: 'root', password: 'wrong-password' },
+		});
+		expect(throttledSsh.statusCode).toBe(429);
+		expect(throttledSsh.headers['retry-after']).toBeDefined();
+
+		// Valid bootstrap from clean IP
+		const okBootstrap = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/setup/verify-ssh',
+			headers: { 'x-forwarded-for': '203.0.113.11' },
+			payload: { username: 'root', password: panel.auth.fallbackBootstrapSecret },
+		});
+		expect(okBootstrap.statusCode).toBe(200);
+		const { bootstrapToken } = okBootstrap.json() as { bootstrapToken: string };
+
+		// 2. Password minimum >= 8 characters on create-owner
+		const shortOwner = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/setup/create-owner',
+			headers: { authorization: `Bearer ${bootstrapToken}` },
+			payload: { authType: 'local', username: 'owner', password: 'short1!' },
+		});
+		expect(shortOwner.statusCode).toBe(400);
+
+		const okOwner = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/setup/create-owner',
+			headers: { authorization: `Bearer ${bootstrapToken}` },
+			payload: { authType: 'local', username: 'owner', password: 'StrongOwnerPass1!' },
+		});
+		expect(okOwner.statusCode).toBe(200);
+
+		// 3. Complete setup behind HTTPS sets Secure cookie
+		const completeRes = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/setup/complete',
+			headers: { authorization: `Bearer ${bootstrapToken}`, 'x-forwarded-proto': 'https' },
+			payload: { serverName: 'sec-node', pulseMode: 'localhost' },
+		});
+		expect(completeRes.statusCode).toBe(200);
+		const setCookie = String(completeRes.headers['set-cookie'] || '');
+		expect(setCookie).toContain('xernerx_panel_session=');
+		expect(setCookie).toContain('Secure');
+		const ownerHeaders = { authorization: `Bearer ${(completeRes.json() as { token: string }).token}` };
+
+		// 4. Create two projects (Project A assigned to operator, Project B restricted)
+		const projA = await panel.gitEngine.createProject({ name: 'Project A' });
+		const projB = await panel.gitEngine.createProject({ name: 'Project B' });
+
+		const svcA = panel.gitEngine.createService(projA.id, {
+			name: 'svc-a',
+			kind: 'image',
+			image: 'alpine:3.20',
+			branch: 'main',
+			rootDir: '.',
+			buildMode: 'auto',
+			command: [],
+			ports: [],
+			volumes: [],
+			restartPolicy: 'unless-stopped',
+			autoDeployWebhook: false,
+			initialEnv: [],
+			deployNow: false,
+		});
+		const svcB = panel.gitEngine.createService(projB.id, {
+			name: 'svc-b',
+			kind: 'image',
+			image: 'alpine:3.20',
+			branch: 'main',
+			rootDir: '.',
+			buildMode: 'auto',
+			command: [],
+			ports: [],
+			volumes: [],
+			restartPolicy: 'unless-stopped',
+			autoDeployWebhook: false,
+			initialEnv: [{ key: 'TOP_SECRET', value: 'b-secret', secret: true }],
+			deployNow: false,
+		});
+		panel.envService.upsertMany(svcB.id, [{ key: 'TOP_SECRET', value: 'b-secret', secret: true, scope: 'both' }]);
+
+		// Create container for Project B
+		const { id: containerBId } = await mockDocker.createAndStartContainer({
+			name: svcB.containerName,
+			image: 'alpine:3.20',
+			labels: {
+				'xernerx.panel.project': projB.id,
+				'xernerx.panel.service': svcB.id,
+			},
+		});
+
+		// Create operator user (short password rejected first)
+		const shortUserRes = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/users',
+			headers: ownerHeaders,
+			payload: { username: 'op1', authType: 'local', password: '1234567', role: 'operator' },
+		});
+		expect(shortUserRes.statusCode).toBe(400);
+
+		const opCreate = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/users',
+			headers: ownerHeaders,
+			payload: { username: 'op1', authType: 'local', password: 'OperatorPass1!', role: 'operator' },
+		});
+		expect(opCreate.statusCode).toBe(201);
+		const opUser = (opCreate.json() as { user: { id: string } }).user;
+		panel.gitEngine.updateProject(projA.id, { allowedUserIds: [opUser.id] });
+
+		const opLogin = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/auth/login',
+			headers: { 'x-forwarded-for': '203.0.113.12' },
+			payload: { username: 'op1', password: 'OperatorPass1!' },
+		});
+		expect(opLogin.statusCode).toBe(200);
+		const opHeaders = { authorization: `Bearer ${(opLogin.json() as { token: string }).token}` };
+
+		// 5. Operator is blocked (403) from Project B's services, env, files, and containers
+		expect((await panel.app.inject({ method: 'PATCH', url: `/api/v1/services/${svcB.id}`, headers: opHeaders, payload: { name: 'hijacked' } })).statusCode).toBe(403);
+		expect((await panel.app.inject({ method: 'DELETE', url: `/api/v1/services/${svcB.id}`, headers: opHeaders })).statusCode).toBe(403);
+		expect((await panel.app.inject({ method: 'POST', url: `/api/v1/services/${svcB.id}/deploy`, headers: opHeaders })).statusCode).toBe(403);
+		expect((await panel.app.inject({ method: 'POST', url: `/api/v1/services/${svcB.id}/action`, headers: opHeaders, payload: { action: 'restart' } })).statusCode).toBe(403);
+		expect((await panel.app.inject({ method: 'GET', url: `/api/v1/services/${svcB.id}/env`, headers: opHeaders })).statusCode).toBe(403);
+		expect((await panel.app.inject({ method: 'GET', url: `/api/v1/services/${svcB.id}/env/export`, headers: opHeaders })).statusCode).toBe(403);
+		expect((await panel.app.inject({ method: 'GET', url: `/api/v1/files/list?rootId=${encodeURIComponent(`service:${svcB.id}`)}`, headers: opHeaders })).statusCode).toBe(403);
+		expect((await panel.app.inject({ method: 'GET', url: `/api/v1/files/list?rootId=${encodeURIComponent(`container:${svcB.id}`)}`, headers: opHeaders })).statusCode).toBe(
+			403
+		);
+		expect((await panel.app.inject({ method: 'GET', url: `/api/v1/files/list?rootId=${encodeURIComponent('mount:0:host')}`, headers: opHeaders })).statusCode).toBe(403);
+		expect((await panel.app.inject({ method: 'GET', url: `/api/v1/containers/${containerBId}`, headers: opHeaders })).statusCode).toBe(403);
+		expect((await panel.app.inject({ method: 'POST', url: `/api/v1/containers/${containerBId}/restart`, headers: opHeaders })).statusCode).toBe(403);
+		expect((await panel.app.inject({ method: 'GET', url: `/api/v1/containers/${containerBId}/logs`, headers: opHeaders })).statusCode).toBe(403);
+
+		// Operator CAN access Project A's service env & file root, and sees only Project A roots / no Project B containers
+		expect((await panel.app.inject({ method: 'GET', url: `/api/v1/services/${svcA.id}/env`, headers: opHeaders })).statusCode).toBe(200);
+		const opRoots = (await panel.app.inject({ method: 'GET', url: '/api/v1/files/roots', headers: opHeaders })).json() as { roots: Array<{ id: string }> };
+		expect(opRoots.roots.map((r) => r.id)).toEqual([`container:${svcA.id}`]);
+		const opContainers = (await panel.app.inject({ method: 'GET', url: '/api/v1/containers', headers: opHeaders })).json() as { containers: Array<{ id: string }> };
+		expect(opContainers.containers.some((c) => c.id === containerBId)).toBe(false);
+
+		// 6. BLOCKED_SEGMENTS blocks secret files even for Owner on an allowed mount root
+		for (const blockedFile of ['.panel.env', 'users.json', 'pulse-link.json', 'panel-services.json', 'panel-projects.json']) {
+			const readBlocked = await panel.app.inject({
+				method: 'GET',
+				url: `/api/v1/files/read?rootId=${encodeURIComponent('mount:0:host')}&path=${encodeURIComponent(blockedFile)}`,
+				headers: ownerHeaders,
+			});
+			expect(readBlocked.statusCode).toBe(403);
+			const dlBlocked = await panel.app.inject({
+				method: 'GET',
+				url: `/api/v1/files/download?rootId=${encodeURIComponent('mount:0:host')}&path=${encodeURIComponent(blockedFile)}`,
+				headers: ownerHeaders,
+			});
+			expect(dlBlocked.statusCode).toBe(403);
+		}
+		const mountList = (await panel.app.inject({ method: 'GET', url: `/api/v1/files/list?rootId=${encodeURIComponent('mount:0:host')}`, headers: ownerHeaders })).json() as {
+			entries: Array<{ name: string }>;
+		};
+		expect(mountList.entries).toHaveLength(0);
+
+		// 7. Login rate limiting (10 failed attempts -> 11th returns 429)
+		for (let i = 0; i < 10; i += 1) {
+			const badLogin = await panel.app.inject({
+				method: 'POST',
+				url: '/api/v1/auth/login',
+				headers: { 'x-forwarded-for': '203.0.113.99' },
+				payload: { username: 'owner', password: 'WrongPassword!' },
+			});
+			expect(badLogin.statusCode).toBe(401);
+		}
+		const throttledLogin = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/auth/login',
+			headers: { 'x-forwarded-for': '203.0.113.99' },
+			payload: { username: 'owner', password: 'WrongPassword!' },
+		});
+		expect(throttledLogin.statusCode).toBe(429);
+		expect(throttledLogin.headers['retry-after']).toBeDefined();
+	});
 });

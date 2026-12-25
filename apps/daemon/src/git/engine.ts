@@ -129,6 +129,43 @@ export class GitDeployEngine {
 		return false;
 	}
 
+	public canUserAccessService(user: { id: string; username?: string; role: string; authType?: string }, serviceId: string): { found: boolean; allowed: boolean } {
+		const service = this.getService(serviceId);
+		if (!service) return { found: false, allowed: false };
+		if (user.role === 'owner' || user.role === 'admin') return { found: true, allowed: true };
+		const project = this.getProject(service.projectId);
+		if (!project) return { found: true, allowed: false };
+		return { found: true, allowed: this.canUserAccessProject(user, project) };
+	}
+
+	public canUserAccessContainer(
+		user: { id: string; username?: string; role: string; authType?: string },
+		container: { name?: string; labels?: Record<string, string> }
+	): boolean {
+		if (user.role === 'owner' || user.role === 'admin') return true;
+		const labels = container.labels ?? {};
+		const labeledProjectId = labels['xernerx.panel.project'];
+		if (labeledProjectId) {
+			const project = this.getProject(labeledProjectId);
+			return Boolean(project && this.canUserAccessProject(user, project));
+		}
+		const labeledServiceId = labels['xernerx.panel.service'];
+		if (labeledServiceId) {
+			return this.canUserAccessService(user, labeledServiceId).allowed;
+		}
+		const cleanName = (container.name || '').replace(/^\/+/, '');
+		const composeProj = labels['com.docker.compose.project'];
+		for (const svc of this.listServices()) {
+			if (cleanName && svc.containerName === cleanName) {
+				return this.canUserAccessService(user, svc.id).allowed;
+			}
+			if (composeProj && composeProj === `xernerx-${svc.id.slice(0, 8)}`) {
+				return this.canUserAccessService(user, svc.id).allowed;
+			}
+		}
+		return false;
+	}
+
 	public getAllAllowedPulseUsernames(extraAdmins: string[] = []): string[] {
 		const set = new Set<string>();
 		for (const u of extraAdmins) {

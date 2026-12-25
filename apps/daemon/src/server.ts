@@ -87,13 +87,13 @@ export async function createPanelServer(options?: { config?: Partial<PanelDaemon
 		onSharesChanged: (usernames) => void pulseBridge.syncSharedUsers(usernames),
 	});
 	await registerSystemRoutes(app, { config, auth, docker, gitEngine, metrics, updater, pulseBridge, headlessSupervisor });
-	await registerContainerRoutes(app, auth, docker);
+	await registerContainerRoutes(app, auth, docker, gitEngine);
 	await registerResourceRoutes(app, auth, docker);
 	await registerProjectRoutes(app, auth, gitEngine, {
 		onSharesChanged: (usernames) => void pulseBridge.syncSharedUsers(usernames),
 	});
 	await registerEnvRoutes(app, auth, envService, gitEngine);
-	await registerFileRoutes(app, auth, fileService);
+	await registerFileRoutes(app, auth, fileService, gitEngine);
 	await registerPulseRoutes(app, { config, auth, pulseBridge, headlessSupervisor });
 
 	// Serve built Local Web UI SPA when available

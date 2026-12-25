@@ -5,7 +5,17 @@ import type { DockerAdapter } from '../docker/adapter.js';
 import type { GitDeployEngine } from '../git/engine.js';
 
 const MAX_EDIT_BYTES = 2 * 1024 * 1024;
-const BLOCKED_SEGMENTS = new Set(['master.key', 'jwt.key', 'auth.json', 'env-vars.json']);
+const BLOCKED_SEGMENTS = new Set([
+	'master.key',
+	'jwt.key',
+	'auth.json',
+	'env-vars.json',
+	'.panel.env',
+	'users.json',
+	'pulse-link.json',
+	'panel-services.json',
+	'panel-projects.json',
+]);
 
 export class PathAccessError extends Error {
 	public readonly statusCode: number;
@@ -160,7 +170,7 @@ export class FileBrowserService {
 			if (seg === '..' || seg === '.') {
 				throw new PathAccessError('Path traversal is not permitted');
 			}
-			if (BLOCKED_SEGMENTS.has(seg)) {
+			if (BLOCKED_SEGMENTS.has(seg.toLowerCase())) {
 				throw new PathAccessError(`Access to "${seg}" is restricted`);
 			}
 		}
@@ -219,7 +229,7 @@ export class FileBrowserService {
 		const entries: FileEntry[] = [];
 
 		for (const dirent of items) {
-			if (BLOCKED_SEGMENTS.has(dirent.name)) continue;
+			if (BLOCKED_SEGMENTS.has(dirent.name.toLowerCase())) continue;
 			if (normalizedRel === '' && dirent.name === '.git') continue;
 			const full = path.join(absPath, dirent.name);
 			try {

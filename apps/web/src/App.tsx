@@ -7,6 +7,7 @@ import { SetupWizard } from './components/SetupWizard';
 import { Badge, Button, Input, SystemThemeSync, ToastBanner } from './components/suite/primitives';
 import { XernerxBanner, XernerxLogo } from './components/suite/XernerxLogo';
 import { apiFetch, setStoredToken } from './lib/api';
+import { isTrustedPulseParentEvent, postMessageToPulseParent } from './lib/embed';
 import { OverviewSection, type OverviewSystemInfo } from './pages/OverviewSection';
 import { SettingsSection } from './pages/SettingsSection';
 
@@ -93,6 +94,7 @@ export default function App() {
 	useEffect(() => {
 		if (!isEmbed) return;
 		const onNavMessage = (event: MessageEvent) => {
+			if (!isTrustedPulseParentEvent(event)) return;
 			const data = event.data as { type?: string; tab?: TabId } | null;
 			if (data?.type === 'xernerx-pulse:navigate' && data.tab) {
 				setTab(data.tab);
@@ -109,6 +111,7 @@ export default function App() {
 		let attempted = false;
 
 		const onMessage = async (event: MessageEvent) => {
+			if (!isTrustedPulseParentEvent(event)) return;
 			const data = event.data as { type?: string; pulseToken?: string } | null;
 			if (!data || data.type !== 'xernerx-pulse:sso' || typeof data.pulseToken !== 'string' || !data.pulseToken || attempted) {
 				return;
@@ -133,11 +136,7 @@ export default function App() {
 		};
 
 		window.addEventListener('message', onMessage);
-		try {
-			window.parent?.postMessage({ type: 'xernerx-panel:ready' }, '*');
-		} catch {
-			// ignore
-		}
+		postMessageToPulseParent({ type: 'xernerx-panel:ready' });
 		return () => window.removeEventListener('message', onMessage);
 	}, [isEmbed, authReady, setupCompleted, authenticated, loadSystemInfo]);
 
@@ -145,21 +144,14 @@ export default function App() {
 		if (!isEmbed) return;
 		const canUsers = Boolean(currentUser && (currentUser.role === 'owner' || currentUser.permissions.manageUsers));
 		const canSettings = Boolean(currentUser && (currentUser.role === 'owner' || currentUser.permissions.manageSettings));
-		try {
-			window.parent?.postMessage(
-				{
-					type: 'xernerx-panel:state',
-					tab,
-					authenticated,
-					canManageUsers: canUsers,
-					canManageSettings: canSettings,
-					dockerConnected: sysInfo?.docker.connected,
-				},
-				'*'
-			);
-		} catch {
-			// ignore
-		}
+		postMessageToPulseParent({
+			type: 'xernerx-panel:state',
+			tab,
+			authenticated,
+			canManageUsers: canUsers,
+			canManageSettings: canSettings,
+			dockerConnected: sysInfo?.docker.connected,
+		});
 	}, [isEmbed, tab, authenticated, currentUser, sysInfo?.docker.connected]);
 
 	const handleLoginSubmit = async (e: React.FormEvent) => {
@@ -279,6 +271,28 @@ export default function App() {
 
 						<div className="pt-1 text-center text-[11px] text-(--text-muted)">Xernerx Suite OAuth — coming soon</div>
 					</form>
+
+					<div className="mt-5 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 border-t border-(--border)/10 pt-3.5 text-[10.5px] text-(--text-muted)">
+						<a href="https://xernerx.com/terms" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+							Terms
+						</a>
+						<span aria-hidden="true">·</span>
+						<a href="https://xernerx.com/privacy" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+							Privacy
+						</a>
+						<span aria-hidden="true">·</span>
+						<a href="https://xernerx.com/cookies" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+							Cookies
+						</a>
+						<span aria-hidden="true">·</span>
+						<a href="https://xernerx.com/security" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+							Security
+						</a>
+						<span aria-hidden="true">·</span>
+						<a href="https://xernerx.com/license" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+							License
+						</a>
+					</div>
 				</div>
 			</div>
 		);
@@ -446,6 +460,29 @@ export default function App() {
 								>
 									<LogOut className="h-3.5 w-3.5" />
 								</button>
+							</div>
+						)}
+						{!sidebarCollapsed && (
+							<div className="mt-2.5 flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 text-[10px] text-(--text-muted)">
+								<a href="https://xernerx.com/terms" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+									Terms
+								</a>
+								<span aria-hidden="true">·</span>
+								<a href="https://xernerx.com/privacy" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+									Privacy
+								</a>
+								<span aria-hidden="true">·</span>
+								<a href="https://xernerx.com/cookies" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+									Cookies
+								</a>
+								<span aria-hidden="true">·</span>
+								<a href="https://xernerx.com/security" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+									Security
+								</a>
+								<span aria-hidden="true">·</span>
+								<a href="https://xernerx.com/license" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+									License
+								</a>
 							</div>
 						)}
 					</div>

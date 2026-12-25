@@ -122,8 +122,12 @@ export async function registerProjectRoutes(
 	});
 
 	app.patch('/api/v1/services/:serviceId', async (req, reply) => {
-		if (!(await auth.requirePermission(req, reply, 'manageProjects'))) return;
+		const user = await auth.requirePermission(req, reply, 'manageProjects');
+		if (!user) return;
 		const { serviceId } = req.params as { serviceId: string };
+		const access = gitEngine.canUserAccessService(user, serviceId);
+		if (!access.found) return reply.code(404).send({ error: 'Service not found' });
+		if (!access.allowed) return reply.code(403).send({ error: 'No access to this project' });
 		const parsed = UpdateProjectServiceInputSchema.safeParse(req.body);
 		if (!parsed.success) {
 			return reply.code(400).send({ error: parsed.error.issues[0]?.message || 'Invalid update input' });
@@ -134,16 +138,24 @@ export async function registerProjectRoutes(
 	});
 
 	app.delete('/api/v1/services/:serviceId', async (req, reply) => {
-		if (!(await auth.requirePermission(req, reply, 'manageProjects'))) return;
+		const user = await auth.requirePermission(req, reply, 'manageProjects');
+		if (!user) return;
 		const { serviceId } = req.params as { serviceId: string };
+		const access = gitEngine.canUserAccessService(user, serviceId);
+		if (!access.found) return reply.code(404).send({ error: 'Service not found' });
+		if (!access.allowed) return reply.code(403).send({ error: 'No access to this project' });
 		const ok = await gitEngine.deleteService(serviceId, true);
 		if (!ok) return reply.code(404).send({ error: 'Service not found' });
 		return { ok: true };
 	});
 
 	app.post('/api/v1/services/:serviceId/deploy', async (req, reply) => {
-		if (!(await auth.requirePermission(req, reply, 'manageProjects'))) return;
+		const user = await auth.requirePermission(req, reply, 'manageProjects');
+		if (!user) return;
 		const { serviceId } = req.params as { serviceId: string };
+		const access = gitEngine.canUserAccessService(user, serviceId);
+		if (!access.found) return reply.code(404).send({ error: 'Service not found' });
+		if (!access.allowed) return reply.code(403).send({ error: 'No access to this project' });
 		try {
 			const deployment = gitEngine.triggerDeploy(serviceId, 'manual');
 			return reply.code(202).send({ deployment });
@@ -153,26 +165,36 @@ export async function registerProjectRoutes(
 	});
 
 	app.post('/api/v1/services/:serviceId/action', async (req, reply) => {
-		if (!(await auth.requirePermission(req, reply, 'manageContainers'))) return;
+		const user = await auth.requirePermission(req, reply, 'manageContainers');
+		if (!user) return;
 		const { serviceId } = req.params as { serviceId: string };
 		const parsed = z.object({ action: z.enum(['start', 'stop', 'restart']) }).safeParse(req.body);
 		if (!parsed.success) return reply.code(400).send({ error: 'Invalid action' });
-		if (!gitEngine.getService(serviceId)) return reply.code(404).send({ error: 'Service not found' });
+		const access = gitEngine.canUserAccessService(user, serviceId);
+		if (!access.found) return reply.code(404).send({ error: 'Service not found' });
+		if (!access.allowed) return reply.code(403).send({ error: 'No access to this project' });
 		const affected = await gitEngine.runServiceAction(serviceId, parsed.data.action);
 		return { ok: true, affected };
 	});
 
 	app.get('/api/v1/services/:serviceId/deployments', async (req, reply) => {
-		if (!(await auth.requireAuth(req, reply))) return;
+		const user = await auth.requireAuth(req, reply);
+		if (!user) return;
 		const { serviceId } = req.params as { serviceId: string };
+		const access = gitEngine.canUserAccessService(user, serviceId);
+		if (!access.found) return reply.code(404).send({ error: 'Service not found' });
+		if (!access.allowed) return reply.code(403).send({ error: 'No access to this project' });
 		return { deployments: gitEngine.listDeployments({ serviceId }) };
 	});
 
 	app.get('/api/v1/deployments/:deployId', async (req, reply) => {
-		if (!(await auth.requireAuth(req, reply))) return;
+		const user = await auth.requireAuth(req, reply);
+		if (!user) return;
 		const { deployId } = req.params as { deployId: string };
 		const deployment = gitEngine.getDeployment(deployId);
 		if (!deployment) return reply.code(404).send({ error: 'Deployment not found' });
+		const access = gitEngine.canUserAccessService(user, deployment.serviceId);
+		if (!access.allowed) return reply.code(403).send({ error: 'No access to this project' });
 		const logs = gitEngine.readDeploymentLogs(deployId);
 		return { deployment, logs };
 	});
@@ -185,6 +207,15 @@ export async function registerProjectRoutes(
 			return;
 		}
 		const { deployId } = req.params as { deployId: string };
+		const deployment = gitEngine.getDeployment(deployId);
+		if (deployment && !gitEngine.canUserAccessService(user, deployment.serviceId).allowed) {
+			socket.close(4003, 'Forbidden');
+			return;
+		}
+		if (!deployment && user.role !== 'owner' && user.role !== 'admin') {
+			socket.close(4004, 'Not found');
+			return;
+		}
 		const unsub = gitEngine.subscribeDeploymentLogs(
 			deployId,
 			(event) => {

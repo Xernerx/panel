@@ -1,6 +1,7 @@
 import os from 'node:os';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { getClientIp, getSessionCookieOptions, SlidingWindowRateLimiter } from '../auth/security.js';
 import { SESSION_COOKIE_NAME, type PanelAuthService } from '../auth/service.js';
 import type { PulseHeadlessSupervisor } from '../bridge/headless-supervisor.js';
 import type { PulseBridge } from '../bridge/pulse-bridge.js';
@@ -46,6 +47,7 @@ export async function registerSetupRoutes(
 	}
 ): Promise<void> {
 	let setupPulseSession: TransientSetupPulseSession | null = null;
+	const verifySshRateLimiter = new SlidingWindowRateLimiter(5, 15 * 60_000);
 
 	const getSetupPulseSession = (): TransientSetupPulseSession | null => {
 		if (!setupPulseSession) return null;
@@ -92,6 +94,12 @@ export async function registerSetupRoutes(
 		if (deps.auth.isSetupCompleted()) {
 			return reply.code(409).send({ error: 'Panel setup is already completed' });
 		}
+		const ip = getClientIp(req);
+		const limit = verifySshRateLimiter.consume(ip);
+		if (!limit.allowed) {
+			reply.header('Retry-After', String(limit.retryAfterSec));
+			return reply.code(429).send({ error: `Too many verification attempts. Try again in ${limit.retryAfterSec}s.` });
+		}
 		const parsed = z
 			.object({
 				username: z.string().trim().max(64).default('root'),
@@ -106,6 +114,7 @@ export async function registerSetupRoutes(
 		if (!verified.ok) {
 			return reply.code(401).send({ error: verified.error || 'Invalid SSH password' });
 		}
+		verifySshRateLimiter.reset(ip);
 
 		const bootstrapToken = await deps.auth.issueBootstrapToken(parsed.data.username);
 		return {
@@ -131,14 +140,12 @@ export async function registerSetupRoutes(
 						.max(64)
 						.regex(/^[a-zA-Z0-9._-]+$/, 'Username may only contain letters, numbers, ., _, or -'),
 					displayName: z.string().trim().max(100).optional(),
-					password: z.string().min(4, 'Password must be at least 4 characters').max(128),
+					password: z.string().min(8, 'Password must be at least 8 characters').max(128),
 				}),
 				z.object({
 					authType: z.literal('pulse'),
 					username: z.string().trim().min(1, 'Pulse username is required').max(64),
 					password: z.string().min(1, 'Pulse password is required').max(128),
-					apiBaseUrl: z.string().url().optional(),
-					relayWsUrl: z.string().min(1).optional(),
 				}),
 			])
 			.safeParse(req.body);
@@ -162,8 +169,9 @@ export async function registerSetupRoutes(
 			};
 		}
 
-		const apiBaseUrl = (parsed.data.apiBaseUrl || deps.config.defaultPulseApiUrl).replace(/\/+$/, '');
-		const relayWsUrl = (parsed.data.relayWsUrl || deps.config.defaultPulseRelayUrl).trim();
+		// Always use server-configured Pulse endpoints (official Pulse Cloud by default; PULSE_API_URL / PULSE_RELAY_URL for internal dev/staging)
+		const apiBaseUrl = deps.config.defaultPulseApiUrl.replace(/\/+$/, '');
+		const relayWsUrl = deps.config.defaultPulseRelayUrl.trim();
 
 		try {
 			const loginRes = await fetch(`${apiBaseUrl}/api/auth/login`, {
@@ -196,7 +204,7 @@ export async function registerSetupRoutes(
 				userId: loginData.user.id,
 				displayName: loginData.user.displayName || loginData.user.username,
 				apiBaseUrl,
-				relayWsUrl: parsed.data.relayWsUrl || loginData.relayUrl || relayWsUrl,
+				relayWsUrl: loginData.relayUrl || relayWsUrl,
 				expiresAt: Date.now() + 20 * 60_000,
 			};
 
@@ -227,14 +235,12 @@ export async function registerSetupRoutes(
 			.object({
 				username: z.string().trim().min(1),
 				password: z.string().min(1),
-				apiBaseUrl: z.string().url().optional(),
-				relayWsUrl: z.string().min(1).optional(),
 			})
 			.safeParse(req.body);
 		if (!parsed.success) return reply.code(400).send({ error: 'Pulse username and password are required' });
 
-		const apiBaseUrl = (parsed.data.apiBaseUrl || deps.config.defaultPulseApiUrl).replace(/\/+$/, '');
-		const relayWsUrl = (parsed.data.relayWsUrl || deps.config.defaultPulseRelayUrl).trim();
+		const apiBaseUrl = deps.config.defaultPulseApiUrl.replace(/\/+$/, '');
+		const relayWsUrl = deps.config.defaultPulseRelayUrl.trim();
 
 		try {
 			const loginRes = await fetch(`${apiBaseUrl}/api/auth/login`, {
@@ -265,7 +271,7 @@ export async function registerSetupRoutes(
 				userId: loginData.user.id,
 				displayName: loginData.user.displayName || loginData.user.username,
 				apiBaseUrl,
-				relayWsUrl: parsed.data.relayWsUrl || loginData.relayUrl || relayWsUrl,
+				relayWsUrl: loginData.relayUrl || relayWsUrl,
 				expiresAt: Date.now() + 20 * 60_000,
 			};
 
@@ -409,12 +415,7 @@ export async function registerSetupRoutes(
 		});
 
 		const token = await deps.auth.issueUserToken(owner);
-		reply.setCookie(SESSION_COOKIE_NAME, token, {
-			path: '/',
-			httpOnly: true,
-			sameSite: 'lax',
-			maxAge: 7 * 24 * 60 * 60,
-		});
+		reply.setCookie(SESSION_COOKIE_NAME, token, getSessionCookieOptions(req));
 
 		return {
 			ok: true,

@@ -5,6 +5,7 @@ import { Cloud, FolderKanban, Plus, Shield, ShieldCheck, Trash2, UserCheck, User
 import { getDefaultPermissionsForRole, type PanelPermissionKey, type PanelPermissions, type PanelRole, type PanelUser, type PulseAccessEntry } from '@xernerx/panel-shared';
 import { Badge, Button, Input, Modal, Toggle } from '../components/suite/primitives';
 import { apiFetch } from '../lib/api';
+import { postMessageToPulseParent } from '../lib/embed';
 
 const PERMISSION_LABELS: Array<{ key: PanelPermissionKey; label: string; desc: string }> = [
 	{ key: 'manageContainers', label: 'Start / Stop Services', desc: 'Start, stop, and restart service containers' },
@@ -38,11 +39,7 @@ export function UsersSection({ currentUser, notify }: { currentUser: PanelUser; 
 
 	const notifyParentShares = (sharedPulseUsernames?: string[]) => {
 		if (!sharedPulseUsernames) return;
-		try {
-			window.parent?.postMessage({ type: 'xernerx-panel:shares', sharedWithUsernames: sharedPulseUsernames }, '*');
-		} catch {
-			// ignore
-		}
+		postMessageToPulseParent({ type: 'xernerx-panel:shares', sharedWithUsernames: sharedPulseUsernames });
 	};
 
 	const load = async () => {
@@ -357,7 +354,7 @@ export function UsersSection({ currentUser, notify }: { currentUser: PanelUser; 
 						<Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="Display name" />
 					</div>
 
-					<Input required type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password (min 4 chars)" />
+					<Input required minLength={8} type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password (min 8 chars)" />
 
 					<div className="space-y-1.5">
 						<label className="text-xs font-semibold text-(--text-muted)">Role Preset</label>

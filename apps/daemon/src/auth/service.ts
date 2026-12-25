@@ -302,8 +302,8 @@ export class PanelAuthService {
 		if (users.some((u) => u.username.toLowerCase() === input.username.trim().toLowerCase())) {
 			throw new Error(`Username "${input.username}" already exists`);
 		}
-		if (input.authType === 'local' && (!input.password || input.password.length < 4)) {
-			throw new Error('Password (min 4 characters) is required for local users');
+		if (input.authType === 'local' && (!input.password || input.password.length < 8)) {
+			throw new Error('Password (min 8 characters) is required for local users');
 		}
 		const now = new Date().toISOString();
 		const perms: PanelPermissions = {
@@ -502,6 +502,9 @@ export class PanelAuthService {
 		const target = users[idx]!;
 		if (target.authType !== 'local') {
 			return { ok: false, error: 'Password changes for Pulse-linked accounts are managed in Xernerx Pulse' };
+		}
+		if (newPassword.length < 8) {
+			return { ok: false, error: 'New password must be at least 8 characters' };
 		}
 		if (!verifyPasswordHash(currentPassword, target.salt, target.passwordHash)) {
 			return { ok: false, error: 'Current password is incorrect' };
