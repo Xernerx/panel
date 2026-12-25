@@ -36,7 +36,7 @@ const EN = {
 	'containers.logs': 'Live Logs',
 	'containers.remove': 'Remove',
 	'pulse.title': 'Xernerx Pulse Master Link',
-	'pulse.subtitle': 'Connect this Panel node to Xernerx Pulse Cloud or your own self-hosted Pulse instance.',
+	'pulse.subtitle': 'Connect this Panel node to Xernerx Pulse Cloud (pulse.xernerx.com) for multi-server remote management.',
 	'pulse.headlessTitle': 'Pulse Headless Companion (:4050)',
 } as const;
 
@@ -78,7 +78,7 @@ const NL: Record<PanelTranslationKey, string> = {
 	'containers.logs': 'Live Logs',
 	'containers.remove': 'Verwijderen',
 	'pulse.title': 'Xernerx Pulse Master Koppeling',
-	'pulse.subtitle': 'Verbind deze Panel-server met Xernerx Pulse Cloud of je eigen self-hosted Pulse instantie.',
+	'pulse.subtitle': 'Verbind deze Panel-server met Xernerx Pulse Cloud (pulse.xernerx.com) voor beheer op afstand.',
 	'pulse.headlessTitle': 'Pulse Headless Companion (:4050)',
 };
 

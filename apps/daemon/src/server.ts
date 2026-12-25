@@ -63,7 +63,7 @@ export async function createPanelServer(options?: { config?: Partial<PanelDaemon
 	const envService = new EnvVaultService(vault);
 	const gitEngine = new GitDeployEngine(vault, envService, docker, { dryRunDocker: options?.dryRunDocker });
 	auth.setPulseProjectAccessChecker((username) => gitEngine.hasPulseUsernameAccess(username));
-	const fileService = new FileBrowserService(gitEngine, config.mountRoots);
+	const fileService = new FileBrowserService(gitEngine, docker, config.mountRoots);
 	const metrics = new HostMetricsSampler(60);
 	const updater = new PanelUpdaterService(vault);
 	const headlessSupervisor = new PulseHeadlessSupervisor(config);

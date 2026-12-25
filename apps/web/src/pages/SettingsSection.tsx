@@ -29,9 +29,6 @@ export function SettingsSection({
 	const [settingsName, setSettingsName] = useState('');
 	const [cloudflareDomain, setCloudflareDomain] = useState('');
 
-	const [hostMode, setHostMode] = useState<'cloud' | 'selfhost'>('cloud');
-	const [apiBaseUrl, setApiBaseUrl] = useState('https://pulse.xernerx.com');
-	const [relayWsUrl, setRelayWsUrl] = useState('wss://relay.pulse.xernerx.com');
 	const [username, setUsername] = useState('');
 	const [password, setPassword] = useState('');
 	const [step, setStep] = useState<'login' | 'enroll'>('login');
@@ -135,11 +132,6 @@ export function SettingsSection({
 			}
 			setServerName((prev) => prev || sys?.settings?.serverName || res.pulse.config.serverName || '');
 			setPanelPublicUrl((prev) => prev || (sys?.settings?.cloudflareDomain ? `https://${sys.settings.cloudflareDomain}` : ''));
-			if (res.pulse.config.apiBaseUrl && res.pulse.config.apiBaseUrl !== 'https://pulse.xernerx.com') {
-				setHostMode('selfhost');
-				setApiBaseUrl(res.pulse.config.apiBaseUrl);
-				setRelayWsUrl(res.pulse.config.relayWsUrl);
-			}
 		} catch (err) {
 			notify('err', err instanceof Error ? err.message : 'Failed to load settings');
 		}
@@ -162,8 +154,6 @@ export function SettingsSection({
 				body: JSON.stringify({
 					username,
 					password,
-					apiBaseUrl: hostMode === 'cloud' ? 'https://pulse.xernerx.com' : apiBaseUrl,
-					relayWsUrl: hostMode === 'cloud' ? 'wss://relay.pulse.xernerx.com' : relayWsUrl,
 				}),
 			});
 			setSites(res.sites);
@@ -358,7 +348,9 @@ export function SettingsSection({
 								<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
 									<Cloud className="h-4 w-4 text-(--accent)" /> Xernerx Pulse Master Link
 								</h3>
-								<p className="text-xs text-(--text-muted) mt-0.5">Connect this server to Pulse Cloud or your own self-hosted Pulse instance.</p>
+								<p className="text-xs text-(--text-muted) mt-0.5">
+									Connect this server to official Xernerx Pulse Cloud (<code>pulse.xernerx.com</code>) or run standalone locally.
+								</p>
 							</div>
 							{pulse && (
 								<Badge variant={pulse.connected ? 'green' : pulse.linked ? 'orange' : 'muted'}>
@@ -420,52 +412,6 @@ export function SettingsSection({
 							</div>
 						) : step === 'login' ? (
 							<form onSubmit={handlePulseLogin} className="space-y-3">
-								<div className="flex gap-4 border-b border-(--border)/10">
-									<button
-										type="button"
-										onClick={() => {
-											setHostMode('cloud');
-											setApiBaseUrl('https://pulse.xernerx.com');
-											setRelayWsUrl('wss://relay.pulse.xernerx.com');
-										}}
-										className={`relative pb-2 text-xs font-semibold cursor-pointer ${
-											hostMode === 'cloud' ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
-										}`}
-									>
-										Pulse Cloud
-										{hostMode === 'cloud' && <span className="absolute inset-x-0 -bottom-px h-0.5 bg-(--accent)" />}
-									</button>
-									<button
-										type="button"
-										onClick={() => setHostMode('selfhost')}
-										className={`relative pb-2 text-xs font-semibold cursor-pointer ${
-											hostMode === 'selfhost' ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
-										}`}
-									>
-										Self-Hosted
-										{hostMode === 'selfhost' && <span className="absolute inset-x-0 -bottom-px h-0.5 bg-(--accent)" />}
-									</button>
-								</div>
-
-								{hostMode === 'selfhost' && (
-									<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-										<Input
-											required
-											value={apiBaseUrl}
-											onChange={(e) => setApiBaseUrl(e.target.value)}
-											placeholder="https://pulse.yourdomain.com"
-											className="font-mono"
-										/>
-										<Input
-											required
-											value={relayWsUrl}
-											onChange={(e) => setRelayWsUrl(e.target.value)}
-											placeholder="wss://relay.yourdomain.com"
-											className="font-mono"
-										/>
-									</div>
-								)}
-
 								<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
 									<Input required value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Pulse username" />
 									<Input required type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Pulse password" />
@@ -594,7 +540,14 @@ export function SettingsSection({
 							</div>
 							<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
 								<Input required type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} placeholder="Current password" />
-								<Input required type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password (min 6 chars)" />
+								<Input
+									required
+									minLength={8}
+									type="password"
+									value={newPassword}
+									onChange={(e) => setNewPassword(e.target.value)}
+									placeholder="New password (min 8 chars)"
+								/>
 							</div>
 							<Button type="submit" size="sm" variant="secondary">
 								Update Password

@@ -13,7 +13,15 @@ function handleFileError(err: unknown): { code: number; error: string } {
 export async function registerFileRoutes(app: FastifyInstance, auth: PanelAuthService, files: FileBrowserService): Promise<void> {
 	app.get('/api/v1/files/roots', async (req, reply) => {
 		if (!(await auth.requireAuth(req, reply))) return;
-		return { roots: files.listRoots() };
+		const query = req.query as { projectId?: string } | undefined;
+		return { roots: files.listRoots(query?.projectId) };
+	});
+
+	app.get('/api/v1/files/shortcuts', async (req, reply) => {
+		if (!(await auth.requireAuth(req, reply))) return;
+		const query = req.query as { rootId?: string } | undefined;
+		if (!query?.rootId) return { shortcuts: [] };
+		return { shortcuts: await files.getShortcuts(query.rootId) };
 	});
 
 	app.get('/api/v1/files/list', async (req, reply) => {
@@ -21,7 +29,7 @@ export async function registerFileRoutes(app: FastifyInstance, auth: PanelAuthSe
 		const query = req.query as { rootId?: string; path?: string } | undefined;
 		if (!query?.rootId) return reply.code(400).send({ error: 'rootId is required' });
 		try {
-			return files.list(query.rootId, query.path || '');
+			return await files.list(query.rootId, query.path || '');
 		} catch (err) {
 			const e = handleFileError(err);
 			return reply.code(e.code).send({ error: e.error });
@@ -33,7 +41,7 @@ export async function registerFileRoutes(app: FastifyInstance, auth: PanelAuthSe
 		const query = req.query as { rootId?: string; path?: string } | undefined;
 		if (!query?.rootId || !query?.path) return reply.code(400).send({ error: 'rootId and path are required' });
 		try {
-			return files.readFile(query.rootId, query.path);
+			return await files.readFile(query.rootId, query.path);
 		} catch (err) {
 			const e = handleFileError(err);
 			return reply.code(e.code).send({ error: e.error });
@@ -45,7 +53,7 @@ export async function registerFileRoutes(app: FastifyInstance, auth: PanelAuthSe
 		const query = req.query as { rootId?: string; path?: string } | undefined;
 		if (!query?.rootId || !query?.path) return reply.code(400).send({ error: 'rootId and path are required' });
 		try {
-			const { filename, buffer } = files.readRawBuffer(query.rootId, query.path);
+			const { filename, buffer } = await files.readRawBuffer(query.rootId, query.path);
 			reply.header('Content-Disposition', `attachment; filename="${filename.replace(/"/g, '')}"`);
 			reply.type('application/octet-stream');
 			return reply.send(buffer);
@@ -60,7 +68,7 @@ export async function registerFileRoutes(app: FastifyInstance, auth: PanelAuthSe
 		const parsed = WriteFileInputSchema.safeParse(req.body);
 		if (!parsed.success) return reply.code(400).send({ error: parsed.error.issues[0]?.message || 'Invalid write payload' });
 		try {
-			files.writeFile(parsed.data.rootId, parsed.data.path, parsed.data.content);
+			await files.writeFile(parsed.data.rootId, parsed.data.path, parsed.data.content);
 			return { ok: true };
 		} catch (err) {
 			const e = handleFileError(err);
@@ -73,7 +81,7 @@ export async function registerFileRoutes(app: FastifyInstance, auth: PanelAuthSe
 		const parsed = CreateDirInputSchema.safeParse(req.body);
 		if (!parsed.success) return reply.code(400).send({ error: parsed.error.issues[0]?.message || 'Invalid mkdir payload' });
 		try {
-			files.createDir(parsed.data.rootId, parsed.data.path);
+			await files.createDir(parsed.data.rootId, parsed.data.path);
 			return reply.code(201).send({ ok: true });
 		} catch (err) {
 			const e = handleFileError(err);
@@ -86,7 +94,7 @@ export async function registerFileRoutes(app: FastifyInstance, auth: PanelAuthSe
 		const parsed = RenameFileInputSchema.safeParse(req.body);
 		if (!parsed.success) return reply.code(400).send({ error: parsed.error.issues[0]?.message || 'Invalid rename payload' });
 		try {
-			files.rename(parsed.data.rootId, parsed.data.fromPath, parsed.data.toPath);
+			await files.rename(parsed.data.rootId, parsed.data.fromPath, parsed.data.toPath);
 			return { ok: true };
 		} catch (err) {
 			const e = handleFileError(err);
@@ -104,7 +112,7 @@ export async function registerFileRoutes(app: FastifyInstance, auth: PanelAuthSe
 			const buf = await part.toBuffer();
 			const dir = (query.dir || '').replace(/^\/+|\/+$/g, '');
 			const targetRel = dir ? `${dir}/${part.filename}` : part.filename;
-			files.writeFile(query.rootId, targetRel, buf);
+			await files.writeFile(query.rootId, targetRel, buf);
 			return reply.code(201).send({ ok: true, path: targetRel, sizeBytes: buf.length });
 		} catch (err) {
 			const e = handleFileError(err);
@@ -117,7 +125,7 @@ export async function registerFileRoutes(app: FastifyInstance, auth: PanelAuthSe
 		const query = req.query as { rootId?: string; path?: string } | undefined;
 		if (!query?.rootId || !query?.path) return reply.code(400).send({ error: 'rootId and path are required' });
 		try {
-			files.deletePath(query.rootId, query.path);
+			await files.deletePath(query.rootId, query.path);
 			return { ok: true };
 		} catch (err) {
 			const e = handleFileError(err);

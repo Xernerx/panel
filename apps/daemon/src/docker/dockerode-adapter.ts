@@ -1,6 +1,67 @@
+import path from 'node:path';
 import Docker from 'dockerode';
-import type { ContainerLogChunk, ContainerStats, ContainerSummary, DockerHostInfo, ImageSummary, NetworkSummary, VolumeSummary } from '@xernerx/panel-shared';
+import type { ContainerLogChunk, ContainerStats, ContainerSummary, DockerHostInfo, FileEntry, ImageSummary, NetworkSummary, VolumeSummary } from '@xernerx/panel-shared';
 import { demuxDockerLogBuffer, splitLogLines, type CreateContainerOptions, type DockerAdapter, type StreamHandle } from './adapter.js';
+
+function buildSingleFileTar(filename: string, content: Buffer): Buffer {
+	const nameBuf = Buffer.from(filename, 'utf8');
+	if (nameBuf.length > 100) {
+		throw new Error('Filename too long for tar header');
+	}
+	const header = Buffer.alloc(512, 0);
+	nameBuf.copy(header, 0);
+	header.write('0000644\0', 100, 'ascii');
+	header.write('0000000\0', 108, 'ascii');
+	header.write('0000000\0', 116, 'ascii');
+	header.write(content.length.toString(8).padStart(11, '0') + '\0', 124, 'ascii');
+	header.write(
+		Math.floor(Date.now() / 1000)
+			.toString(8)
+			.padStart(11, '0') + '\0',
+		136,
+		'ascii'
+	);
+	header.fill(0x20, 148, 156);
+	header.write('0', 156, 'ascii');
+	header.write('ustar\0', 257, 'ascii');
+	header.write('00', 263, 'ascii');
+
+	let checksum = 0;
+	for (let i = 0; i < 512; i += 1) checksum += header[i]!;
+	header.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+
+	const padLen = (512 - (content.length % 512)) % 512;
+	return Buffer.concat([header, content, Buffer.alloc(padLen, 0), Buffer.alloc(1024, 0)]);
+}
+
+function demuxDockerRawStreams(buf: Buffer): { stdout: Buffer; stderr: Buffer } {
+	if (buf.length === 0) return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+	const stdoutChunks: Buffer[] = [];
+	const stderrChunks: Buffer[] = [];
+	let offset = 0;
+	let parsedFrames = 0;
+
+	while (offset + 8 <= buf.length) {
+		const streamType = buf[offset];
+		const zero1 = buf[offset + 1];
+		const zero2 = buf[offset + 2];
+		const zero3 = buf[offset + 3];
+		const payloadLen = buf.readUInt32BE(offset + 4);
+		if ((streamType === 1 || streamType === 2 || streamType === 0) && zero1 === 0 && zero2 === 0 && zero3 === 0 && offset + 8 + payloadLen <= buf.length) {
+			const slice = buf.subarray(offset + 8, offset + 8 + payloadLen);
+			if (streamType === 2) stderrChunks.push(slice);
+			else stdoutChunks.push(slice);
+			offset += 8 + payloadLen;
+			parsedFrames += 1;
+		} else {
+			break;
+		}
+	}
+
+	if (parsedFrames === 0) return { stdout: buf, stderr: Buffer.alloc(0) };
+	if (offset < buf.length) stdoutChunks.push(buf.subarray(offset));
+	return { stdout: Buffer.concat(stdoutChunks), stderr: Buffer.concat(stderrChunks) };
+}
 
 function createDockerClient(options?: { dockerHost?: string; socketPath?: string }): { docker: Docker; socketLabel: string } {
 	if (options?.dockerHost) {
@@ -465,5 +526,137 @@ export class DockerodeAdapter implements DockerAdapter {
 
 	public async removeNetwork(id: string): Promise<void> {
 		await this.docker.getNetwork(id).remove();
+	}
+
+	private async execRaw(containerId: string, cmd: string[]): Promise<{ stdout: Buffer; stderr: Buffer; exitCode: number }> {
+		const container = this.docker.getContainer(containerId);
+		const exec = await container.exec({
+			Cmd: cmd,
+			AttachStdout: true,
+			AttachStderr: true,
+		});
+		const stream = (await exec.start({ hijack: true, stdin: false })) as unknown as NodeJS.ReadableStream;
+		const chunks: Buffer[] = [];
+		await new Promise<void>((resolve, reject) => {
+			stream.on('data', (chunk: Buffer | string) => {
+				chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8'));
+			});
+			stream.on('error', reject);
+			stream.on('end', () => resolve());
+		});
+		const inspected = await exec.inspect();
+		const { stdout, stderr } = demuxDockerRawStreams(Buffer.concat(chunks));
+		return { stdout, stderr, exitCode: inspected.ExitCode ?? 0 };
+	}
+
+	public async listContainerFiles(containerId: string, dirPath: string): Promise<FileEntry[]> {
+		const absDir = '/' + dirPath.replace(/^\/+/, '');
+		const script = [
+			'cd "$1" 2>/dev/null || exit 2',
+			'for f in .* *; do',
+			'  [ "$f" = "." ] || [ "$f" = ".." ] && continue',
+			'  [ -e "$f" ] || [ -L "$f" ] || continue',
+			'  if [ -L "$f" ]; then',
+			'    if [ -d "$f" ]; then k=d; else k=l; fi; s=0',
+			'  elif [ -d "$f" ]; then',
+			'    k=d; s=0',
+			'  else',
+			'    k=f; s=$(stat -c "%s" "$f" 2>/dev/null || ls -ln "$f" 2>/dev/null | awk "{print \\$5}" || echo 0)',
+			'  fi',
+			'  printf "%s\\t%s\\t%s\\n" "$k" "$s" "$f"',
+			'done',
+		].join('\n');
+
+		const res = await this.execRaw(containerId, ['sh', '-c', script, '_', absDir]);
+		if (res.exitCode !== 0) {
+			throw new Error(res.stderr.toString('utf8').trim() || `Unable to list "${absDir}" inside container`);
+		}
+
+		const normalizedPrefix = dirPath.replace(/^\/+|\/+$/g, '');
+		const now = new Date().toISOString();
+		const entries: FileEntry[] = [];
+
+		for (const line of res.stdout.toString('utf8').split(/\r?\n/)) {
+			if (!line) continue;
+			const firstTab = line.indexOf('\t');
+			const secondTab = firstTab >= 0 ? line.indexOf('\t', firstTab + 1) : -1;
+			if (firstTab < 0 || secondTab < 0) continue;
+			const kindCode = line.slice(0, firstTab);
+			const sizeRaw = line.slice(firstTab + 1, secondTab);
+			const name = line.slice(secondTab + 1);
+			if (!name || name === '.' || name === '..') continue;
+			const entryPath = normalizedPrefix ? `${normalizedPrefix}/${name}` : name;
+			entries.push({
+				name,
+				path: entryPath,
+				kind: kindCode === 'd' ? 'directory' : kindCode === 'l' ? 'symlink' : 'file',
+				sizeBytes: kindCode === 'd' ? 0 : Number.parseInt(sizeRaw, 10) || 0,
+				modifiedAt: now,
+			});
+		}
+
+		entries.sort((a, b) => {
+			if (a.kind === 'directory' && b.kind !== 'directory') return -1;
+			if (a.kind !== 'directory' && b.kind === 'directory') return 1;
+			return a.name.localeCompare(b.name);
+		});
+		return entries;
+	}
+
+	public async readContainerFile(containerId: string, filePath: string): Promise<{ buffer: Buffer; sizeBytes: number }> {
+		const absPath = '/' + filePath.replace(/^\/+/, '');
+		const sizeCheck = await this.execRaw(containerId, ['sh', '-c', '[ -f "$1" ] || exit 2; stat -c "%s" "$1" 2>/dev/null || ls -ln "$1" | awk "{print \\$5}"', '_', absPath]);
+		if (sizeCheck.exitCode !== 0) {
+			throw new Error(`File "${absPath}" not found inside container`);
+		}
+		const sizeBytes = Number.parseInt(sizeCheck.stdout.toString('utf8').trim(), 10) || 0;
+		if (sizeBytes > 25 * 1024 * 1024) {
+			return { buffer: Buffer.alloc(0), sizeBytes };
+		}
+		const read = await this.execRaw(containerId, ['cat', absPath]);
+		if (read.exitCode !== 0) {
+			throw new Error(read.stderr.toString('utf8').trim() || `Failed to read "${absPath}"`);
+		}
+		return { buffer: read.stdout, sizeBytes: read.stdout.length };
+	}
+
+	public async writeContainerFile(containerId: string, filePath: string, content: Buffer): Promise<void> {
+		const absPath = '/' + filePath.replace(/^\/+/, '');
+		const parentDir = path.posix.dirname(absPath);
+		const baseName = path.posix.basename(absPath);
+		if (!baseName || baseName === '/' || baseName === '.') {
+			throw new Error('Invalid container file path');
+		}
+		await this.execRaw(containerId, ['mkdir', '-p', parentDir]).catch(() => {});
+		const tarBuf = buildSingleFileTar(baseName, content);
+		await this.docker.getContainer(containerId).putArchive(tarBuf, { path: parentDir });
+	}
+
+	public async createContainerDir(containerId: string, dirPath: string): Promise<void> {
+		const absPath = '/' + dirPath.replace(/^\/+/, '');
+		const res = await this.execRaw(containerId, ['mkdir', '-p', absPath]);
+		if (res.exitCode !== 0) {
+			throw new Error(res.stderr.toString('utf8').trim() || `Failed to create folder "${absPath}"`);
+		}
+	}
+
+	public async renameContainerPath(containerId: string, fromPath: string, toPath: string): Promise<void> {
+		const fromAbs = '/' + fromPath.replace(/^\/+/, '');
+		const toAbs = '/' + toPath.replace(/^\/+/, '');
+		const res = await this.execRaw(containerId, ['mv', fromAbs, toAbs]);
+		if (res.exitCode !== 0) {
+			throw new Error(res.stderr.toString('utf8').trim() || `Failed to rename "${fromAbs}"`);
+		}
+	}
+
+	public async deleteContainerPath(containerId: string, targetPath: string): Promise<void> {
+		const absPath = '/' + targetPath.replace(/^\/+/, '').replace(/\/+$/, '');
+		if (absPath === '/' || !absPath) {
+			throw new Error('Cannot delete container root directory');
+		}
+		const res = await this.execRaw(containerId, ['rm', '-rf', absPath]);
+		if (res.exitCode !== 0) {
+			throw new Error(res.stderr.toString('utf8').trim() || `Failed to delete "${absPath}"`);
+		}
 	}
 }

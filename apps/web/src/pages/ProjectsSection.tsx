@@ -491,7 +491,7 @@ export function ProjectsSection({
 						<span className="font-bold text-(--text)">Files</span>
 					</div>
 				</div>
-				<FileBrowser fixedRootId={`project:${filesProject.id}`} notify={notify} />
+				<FileBrowser projectId={filesProject.id} notify={notify} />
 			</div>
 		);
 	}
@@ -683,7 +683,19 @@ export function ProjectsSection({
 					/>
 				)}
 
-				{detailTab === 'files' && <FileBrowser fixedRootId={`service:${selectedService.id}`} notify={notify} />}
+				{detailTab === 'files' && (
+					<FileBrowser
+						rootOptions={
+							selectedService.kind === 'git'
+								? [
+										{ id: `service:${selectedService.id}`, label: 'Workspace' },
+										{ id: `container:${selectedService.id}`, label: 'Container' },
+									]
+								: [{ id: `container:${selectedService.id}`, label: 'Container' }]
+						}
+						notify={notify}
+					/>
+				)}
 
 				{detailTab === 'settings' && (
 					<div className="max-w-2xl divide-y divide-(--border)/12">

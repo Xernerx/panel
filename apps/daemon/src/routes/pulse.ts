@@ -61,8 +61,6 @@ export async function registerPulseRoutes(
 			.object({
 				username: z.string().trim().min(1),
 				password: z.string().min(1),
-				apiBaseUrl: z.string().url().optional(),
-				relayWsUrl: z.string().min(1).optional(),
 			})
 			.safeParse(req.body);
 
@@ -70,8 +68,9 @@ export async function registerPulseRoutes(
 			return reply.code(400).send({ error: 'Username and password are required' });
 		}
 
-		const apiBaseUrl = (parsed.data.apiBaseUrl || deps.config.defaultPulseApiUrl).replace(/\/+$/, '');
-		const relayWsUrl = (parsed.data.relayWsUrl || deps.config.defaultPulseRelayUrl).trim();
+		// Always use server-configured Pulse endpoints (official Pulse Cloud by default; PULSE_API_URL / PULSE_RELAY_URL for internal dev/staging)
+		const apiBaseUrl = deps.config.defaultPulseApiUrl.replace(/\/+$/, '');
+		const relayWsUrl = deps.config.defaultPulseRelayUrl.trim();
 
 		try {
 			const loginRes = await fetch(`${apiBaseUrl}/api/auth/login`, {
@@ -104,7 +103,7 @@ export async function registerPulseRoutes(
 				userId: loginData.user.id,
 				displayName: loginData.user.displayName || loginData.user.username,
 				apiBaseUrl,
-				relayWsUrl: parsed.data.relayWsUrl || loginData.relayUrl || relayWsUrl,
+				relayWsUrl: loginData.relayUrl || relayWsUrl,
 				expiresAt: Date.now() + 15 * 60_000,
 			};
 

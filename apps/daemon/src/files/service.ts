@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FileContentResponse, FileEntry, FileListResponse, FileRoot } from '@xernerx/panel-shared';
+import type { DockerAdapter } from '../docker/adapter.js';
 import type { GitDeployEngine } from '../git/engine.js';
 
 const MAX_EDIT_BYTES = 2 * 1024 * 1024;
@@ -22,35 +23,109 @@ function isLikelyBinary(buf: Buffer): boolean {
 	return false;
 }
 
+function normalizeContainerRelPath(relPath = ''): string {
+	const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+	const parts: string[] = [];
+	for (const seg of cleaned.split('/').filter(Boolean)) {
+		if (seg === '.') continue;
+		if (seg === '..') {
+			parts.pop();
+			continue;
+		}
+		parts.push(seg);
+	}
+	return parts.join('/');
+}
+
 export class FileBrowserService {
 	private readonly gitEngine: GitDeployEngine;
+	private readonly docker: DockerAdapter;
 	private readonly mountRoots: Array<{ id: string; label: string; absPath: string }>;
 
-	constructor(gitEngine: GitDeployEngine, mountRoots: Array<{ id: string; label: string; absPath: string }>) {
+	constructor(gitEngine: GitDeployEngine, docker: DockerAdapter, mountRoots: Array<{ id: string; label: string; absPath: string }>) {
 		this.gitEngine = gitEngine;
+		this.docker = docker;
 		this.mountRoots = mountRoots;
 	}
 
-	public listRoots(): FileRoot[] {
+	public listRoots(projectIdFilter?: string): FileRoot[] {
 		const roots: FileRoot[] = [];
 		const projectsById = new Map(this.gitEngine.listProjects().map((p) => [p.id, p]));
-		for (const service of this.gitEngine.listServices()) {
+		const services = projectIdFilter ? this.gitEngine.listServices(projectIdFilter) : this.gitEngine.listServices();
+
+		for (const service of services) {
 			const parent = projectsById.get(service.projectId);
+			const prefix = projectIdFilter ? service.name : parent ? `${parent.name} / ${service.name}` : service.name;
 			roots.push({
-				id: `service:${service.id}`,
-				label: parent ? `${parent.name} / ${service.name}` : service.name,
+				id: `container:${service.id}`,
+				label: `${prefix} (Container)`,
 				kind: 'project',
 				projectId: service.projectId,
 			});
+			if (service.kind === 'git') {
+				roots.push({
+					id: `service:${service.id}`,
+					label: `${prefix} (Workspace)`,
+					kind: 'project',
+					projectId: service.projectId,
+				});
+			}
 		}
-		for (const mount of this.mountRoots) {
-			roots.push({
-				id: mount.id,
-				label: mount.label,
-				kind: 'mount',
-			});
+
+		if (!projectIdFilter) {
+			for (const mount of this.mountRoots) {
+				roots.push({
+					id: mount.id,
+					label: mount.label,
+					kind: 'mount',
+				});
+			}
 		}
 		return roots;
+	}
+
+	private async resolveServiceContainerId(serviceId: string): Promise<string> {
+		const service = this.gitEngine.getService(serviceId);
+		if (!service) throw new PathAccessError(`Service "${serviceId}" not found`, 404);
+		const containers = await this.gitEngine.getServiceContainers(serviceId);
+		const running = containers.find((c) => c.state === 'running') ?? containers[0];
+		if (!running) {
+			throw new PathAccessError(`No container running for "${service.name}" yet — deploy or start this service first.`, 404);
+		}
+		if (running.state !== 'running') {
+			throw new PathAccessError(`Container "${running.name}" is ${running.state} — start it to browse its live filesystem.`, 409);
+		}
+		return running.id;
+	}
+
+	public async getShortcuts(rootId: string): Promise<Array<{ label: string; path: string }>> {
+		if (!rootId.startsWith('container:')) return [];
+		try {
+			const serviceId = rootId.slice('container:'.length);
+			const containerId = await this.resolveServiceContainerId(serviceId);
+			const info = await this.docker.inspectContainer(containerId);
+			const shortcuts: Array<{ label: string; path: string }> = [{ label: '/', path: '' }];
+			const seen = new Set<string>(['']);
+
+			const workDir = ((info.Config as { WorkingDir?: string } | undefined)?.WorkingDir || '').trim();
+			const normWork = normalizeContainerRelPath(workDir);
+			if (normWork && !seen.has(normWork)) {
+				seen.add(normWork);
+				shortcuts.push({ label: `/${normWork}`, path: normWork });
+			}
+
+			const mounts = (info.Mounts as Array<{ Destination?: string }> | undefined) || [];
+			for (const m of mounts) {
+				const dest = normalizeContainerRelPath(m.Destination || '');
+				if (dest && !seen.has(dest)) {
+					seen.add(dest);
+					shortcuts.push({ label: `/${dest}`, path: dest });
+				}
+			}
+			return shortcuts;
+		} catch {
+			return [{ label: '/', path: '' }];
+		}
 	}
 
 	private resolveRootBase(rootId: string): string {
@@ -80,7 +155,6 @@ export class FileBrowserService {
 		const baseDir = this.resolveRootBase(rootId);
 		const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
 
-		// Block explicit traversal segments and sensitive files
 		const segments = cleaned.split('/').filter(Boolean);
 		for (const seg of segments) {
 			if (seg === '..' || seg === '.') {
@@ -112,7 +186,6 @@ export class FileBrowserService {
 			throw new PathAccessError('Path does not exist', 404);
 		}
 
-		// Verify nearest existing parent doesn't escape via symlink
 		let parent = path.dirname(candidate);
 		while (parent !== baseDir && !fs.existsSync(parent)) {
 			parent = path.dirname(parent);
@@ -127,7 +200,15 @@ export class FileBrowserService {
 		return { baseDir, absPath: candidate, normalizedRel: segments.join('/') };
 	}
 
-	public list(rootId: string, relPath = ''): FileListResponse {
+	public async list(rootId: string, relPath = ''): Promise<FileListResponse> {
+		if (rootId.startsWith('container:')) {
+			const serviceId = rootId.slice('container:'.length);
+			const containerId = await this.resolveServiceContainerId(serviceId);
+			const norm = normalizeContainerRelPath(relPath);
+			const entries = await this.docker.listContainerFiles(containerId, norm);
+			return { rootId, path: norm, entries };
+		}
+
 		const { absPath, normalizedRel } = this.resolveSafePath(rootId, relPath, { mustExist: true });
 		const stat = fs.statSync(absPath);
 		if (!stat.isDirectory()) {
@@ -165,7 +246,36 @@ export class FileBrowserService {
 		return { rootId, path: normalizedRel, entries };
 	}
 
-	public readFile(rootId: string, relPath: string): FileContentResponse {
+	public async readFile(rootId: string, relPath: string): Promise<FileContentResponse> {
+		if (rootId.startsWith('container:')) {
+			const serviceId = rootId.slice('container:'.length);
+			const containerId = await this.resolveServiceContainerId(serviceId);
+			const norm = normalizeContainerRelPath(relPath);
+			const { buffer, sizeBytes } = await this.docker.readContainerFile(containerId, norm);
+			const name = path.posix.basename(norm);
+			if (sizeBytes > MAX_EDIT_BYTES) {
+				return {
+					rootId,
+					path: norm,
+					name,
+					sizeBytes,
+					modifiedAt: new Date().toISOString(),
+					isBinary: true,
+					content: null,
+				};
+			}
+			const binary = isLikelyBinary(buffer);
+			return {
+				rootId,
+				path: norm,
+				name,
+				sizeBytes,
+				modifiedAt: new Date().toISOString(),
+				isBinary: binary,
+				content: binary ? null : buffer.toString('utf8'),
+			};
+		}
+
 		const { absPath, normalizedRel } = this.resolveSafePath(rootId, relPath, { mustExist: true });
 		const stat = fs.statSync(absPath);
 		if (!stat.isFile()) {
@@ -195,32 +305,73 @@ export class FileBrowserService {
 		};
 	}
 
-	public readRawBuffer(rootId: string, relPath: string): { filename: string; buffer: Buffer } {
+	public async readRawBuffer(rootId: string, relPath: string): Promise<{ filename: string; buffer: Buffer }> {
+		if (rootId.startsWith('container:')) {
+			const serviceId = rootId.slice('container:'.length);
+			const containerId = await this.resolveServiceContainerId(serviceId);
+			const norm = normalizeContainerRelPath(relPath);
+			const { buffer } = await this.docker.readContainerFile(containerId, norm);
+			return { filename: path.posix.basename(norm), buffer };
+		}
+
 		const { absPath } = this.resolveSafePath(rootId, relPath, { mustExist: true });
 		const stat = fs.statSync(absPath);
 		if (!stat.isFile()) throw new PathAccessError('Target path is not a regular file', 400);
 		return { filename: path.basename(absPath), buffer: fs.readFileSync(absPath) };
 	}
 
-	public writeFile(rootId: string, relPath: string, content: string | Buffer): void {
+	public async writeFile(rootId: string, relPath: string, content: string | Buffer): Promise<void> {
+		if (rootId.startsWith('container:')) {
+			const serviceId = rootId.slice('container:'.length);
+			const containerId = await this.resolveServiceContainerId(serviceId);
+			const norm = normalizeContainerRelPath(relPath);
+			const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+			await this.docker.writeContainerFile(containerId, norm, buf);
+			return;
+		}
+
 		const { absPath } = this.resolveSafePath(rootId, relPath, { mustExist: false });
 		fs.mkdirSync(path.dirname(absPath), { recursive: true });
 		fs.writeFileSync(absPath, content);
 	}
 
-	public createDir(rootId: string, relPath: string): void {
+	public async createDir(rootId: string, relPath: string): Promise<void> {
+		if (rootId.startsWith('container:')) {
+			const serviceId = rootId.slice('container:'.length);
+			const containerId = await this.resolveServiceContainerId(serviceId);
+			const norm = normalizeContainerRelPath(relPath);
+			await this.docker.createContainerDir(containerId, norm);
+			return;
+		}
+
 		const { absPath } = this.resolveSafePath(rootId, relPath, { mustExist: false });
 		fs.mkdirSync(absPath, { recursive: true });
 	}
 
-	public rename(rootId: string, fromPath: string, toPath: string): void {
+	public async rename(rootId: string, fromPath: string, toPath: string): Promise<void> {
+		if (rootId.startsWith('container:')) {
+			const serviceId = rootId.slice('container:'.length);
+			const containerId = await this.resolveServiceContainerId(serviceId);
+			await this.docker.renameContainerPath(containerId, normalizeContainerRelPath(fromPath), normalizeContainerRelPath(toPath));
+			return;
+		}
+
 		const src = this.resolveSafePath(rootId, fromPath, { mustExist: true });
 		const dst = this.resolveSafePath(rootId, toPath, { mustExist: false });
 		fs.mkdirSync(path.dirname(dst.absPath), { recursive: true });
 		fs.renameSync(src.absPath, dst.absPath);
 	}
 
-	public deletePath(rootId: string, relPath: string): void {
+	public async deletePath(rootId: string, relPath: string): Promise<void> {
+		if (rootId.startsWith('container:')) {
+			const serviceId = rootId.slice('container:'.length);
+			const containerId = await this.resolveServiceContainerId(serviceId);
+			const norm = normalizeContainerRelPath(relPath);
+			if (!norm) throw new PathAccessError('Cannot delete root directory');
+			await this.docker.deleteContainerPath(containerId, norm);
+			return;
+		}
+
 		const { baseDir, absPath } = this.resolveSafePath(rootId, relPath, { mustExist: true });
 		if (absPath === baseDir) {
 			throw new PathAccessError('Cannot delete root directory');

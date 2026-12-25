@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { ContainerLogChunk, ContainerStats, ContainerSummary, DockerHostInfo, ImageSummary, NetworkSummary, VolumeSummary } from '@xernerx/panel-shared';
+import type { ContainerLogChunk, ContainerStats, ContainerSummary, DockerHostInfo, FileEntry, ImageSummary, NetworkSummary, VolumeSummary } from '@xernerx/panel-shared';
 import type { CreateContainerOptions, DockerAdapter, StreamHandle } from './adapter.js';
 
 export class MockDockerAdapter implements DockerAdapter {
@@ -274,4 +274,26 @@ export class MockDockerAdapter implements DockerAdapter {
 	public async removeNetwork(id: string): Promise<void> {
 		this.networks.delete(id);
 	}
+
+	public async listContainerFiles(_containerId: string, dirPath: string): Promise<FileEntry[]> {
+		const prefix = dirPath.replace(/^\/+|\/+$/g, '');
+		const now = new Date().toISOString();
+		if (!prefix) {
+			return [
+				{ name: 'app', path: 'app', kind: 'directory', sizeBytes: 0, modifiedAt: now },
+				{ name: 'etc', path: 'etc', kind: 'directory', sizeBytes: 0, modifiedAt: now },
+			];
+		}
+		return [{ name: 'config.json', path: `${prefix}/config.json`, kind: 'file', sizeBytes: 16, modifiedAt: now }];
+	}
+
+	public async readContainerFile(): Promise<{ buffer: Buffer; sizeBytes: number }> {
+		const buf = Buffer.from('{"mock":true}\n', 'utf8');
+		return { buffer: buf, sizeBytes: buf.length };
+	}
+
+	public async writeContainerFile(): Promise<void> {}
+	public async createContainerDir(): Promise<void> {}
+	public async renameContainerPath(): Promise<void> {}
+	public async deleteContainerPath(): Promise<void> {}
 }

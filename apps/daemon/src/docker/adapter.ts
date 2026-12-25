@@ -3,6 +3,7 @@ import type {
 	ContainerStats,
 	ContainerSummary,
 	DockerHostInfo,
+	FileEntry,
 	ImageSummary,
 	NetworkSummary,
 	ProjectPortMapping,
@@ -58,6 +59,12 @@ export interface DockerAdapter {
 	ensureNetwork(name: string, labels?: Record<string, string>): Promise<NetworkSummary>;
 	connectContainerToNetwork(networkName: string, containerId: string, aliases?: string[]): Promise<void>;
 	removeNetwork(id: string): Promise<void>;
+	listContainerFiles(containerId: string, dirPath: string): Promise<FileEntry[]>;
+	readContainerFile(containerId: string, filePath: string): Promise<{ buffer: Buffer; sizeBytes: number }>;
+	writeContainerFile(containerId: string, filePath: string, content: Buffer): Promise<void>;
+	createContainerDir(containerId: string, dirPath: string): Promise<void>;
+	renameContainerPath(containerId: string, fromPath: string, toPath: string): Promise<void>;
+	deleteContainerPath(containerId: string, targetPath: string): Promise<void>;
 }
 
 /**

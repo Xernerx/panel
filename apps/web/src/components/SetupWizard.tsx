@@ -41,9 +41,6 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 	const [showOwnerPass, setShowOwnerPass] = useState(false);
 
 	// Pulse login fields (used in Step 2 for Pulse owner OR optionally in Step 3 for Local owner)
-	const [pulseHostMode, setPulseHostMode] = useState<'cloud' | 'selfhost'>('cloud');
-	const [pulseApiUrl, setPulseApiUrl] = useState('https://pulse.xernerx.com');
-	const [pulseRelayUrl, setPulseRelayUrl] = useState('wss://relay.pulse.xernerx.com');
 	const [pulseUsername, setPulseUsername] = useState('');
 	const [pulsePassword, setPulsePassword] = useState('');
 
@@ -65,8 +62,6 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 				setSshUser(s.defaultSshUser || 'root');
 				setServerName(s.defaultServerName || '');
 				setCloudflareDomain(s.cloudflareDomain || '');
-				setPulseApiUrl(s.defaultPulseApiUrl || 'https://pulse.xernerx.com');
-				setPulseRelayUrl(s.defaultPulseRelayUrl || 'wss://relay.pulse.xernerx.com');
 			} catch (err) {
 				setError(err instanceof Error ? err.message : 'Unable to load setup status');
 			}
@@ -125,8 +120,6 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 						authType: 'pulse',
 						username: pulseUsername.trim(),
 						password: pulsePassword,
-						apiBaseUrl: pulseHostMode === 'cloud' ? 'https://pulse.xernerx.com' : pulseApiUrl.trim(),
-						relayWsUrl: pulseHostMode === 'cloud' ? 'wss://relay.pulse.xernerx.com' : pulseRelayUrl.trim(),
 					}),
 				});
 				setPulseConnectedInWizard(true);
@@ -151,8 +144,6 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 				body: JSON.stringify({
 					username: pulseUsername.trim(),
 					password: pulsePassword,
-					apiBaseUrl: pulseHostMode === 'cloud' ? 'https://pulse.xernerx.com' : pulseApiUrl.trim(),
-					relayWsUrl: pulseHostMode === 'cloud' ? 'wss://relay.pulse.xernerx.com' : pulseRelayUrl.trim(),
 				}),
 			});
 			setPulseConnectedInWizard(true);
@@ -362,47 +353,12 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 
 						{ownerMode === 'pulse' ? (
 							<div className="space-y-3">
-								<div className="flex gap-2">
-									<button
-										type="button"
-										onClick={() => {
-											setPulseHostMode('cloud');
-											setPulseApiUrl('https://pulse.xernerx.com');
-											setPulseRelayUrl('wss://relay.pulse.xernerx.com');
-										}}
-										className={`cursor-pointer rounded-xl border px-3 py-1.5 text-xs font-semibold ${
-											pulseHostMode === 'cloud' ? 'border-(--accent)/45 bg-(--accent)/15 text-(--accent)' : 'border-(--border)/15 text-(--text-muted)'
-										}`}
-									>
-										Pulse Cloud
-									</button>
-									<button
-										type="button"
-										onClick={() => setPulseHostMode('selfhost')}
-										className={`cursor-pointer rounded-xl border px-3 py-1.5 text-xs font-semibold ${
-											pulseHostMode === 'selfhost' ? 'border-(--accent)/45 bg-(--accent)/15 text-(--accent)' : 'border-(--border)/15 text-(--text-muted)'
-										}`}
-									>
-										Self-Hosted Pulse
-									</button>
+								<div className="flex items-center gap-2 rounded-xl border border-(--accent)/30 bg-(--accent)/10 px-3 py-2 text-xs text-(--text-muted)">
+									<Cloud className="h-3.5 w-3.5 shrink-0 text-(--accent)" />
+									<span>
+										Connects to official <strong className="text-(--text)">Xernerx Pulse Cloud</strong> (<code>pulse.xernerx.com</code>)
+									</span>
 								</div>
-
-								{pulseHostMode === 'selfhost' && (
-									<div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-										<Input
-											value={pulseApiUrl}
-											onChange={(e) => setPulseApiUrl(e.target.value)}
-											placeholder="https://pulse.yourdomain.com"
-											className="font-mono text-xs"
-										/>
-										<Input
-											value={pulseRelayUrl}
-											onChange={(e) => setPulseRelayUrl(e.target.value)}
-											placeholder="wss://relay.yourdomain.com"
-											className="font-mono text-xs"
-										/>
-									</div>
-								)}
 
 								<Input required value={pulseUsername} onChange={(e) => setPulseUsername(e.target.value)} placeholder="Pulse username" autoComplete="username" />
 								<div className="relative">
@@ -443,10 +399,11 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 								<div className="relative">
 									<Input
 										required
+										minLength={8}
 										type={showOwnerPass ? 'text' : 'password'}
 										value={localPassword}
 										onChange={(e) => setLocalPassword(e.target.value)}
-										placeholder="Password (min 4 characters)"
+										placeholder="Password (min 8 characters)"
 										autoComplete="new-password"
 										className="pr-11"
 									/>
@@ -591,6 +548,28 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 						</div>
 					</form>
 				)}
+
+				<div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 border-t border-(--border)/10 pt-3 text-[10.5px] text-(--text-muted)">
+					<a href="https://xernerx.com/terms" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+						Terms
+					</a>
+					<span aria-hidden="true">·</span>
+					<a href="https://xernerx.com/privacy" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+						Privacy
+					</a>
+					<span aria-hidden="true">·</span>
+					<a href="https://xernerx.com/cookies" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+						Cookies
+					</a>
+					<span aria-hidden="true">·</span>
+					<a href="https://xernerx.com/security" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+						Security
+					</a>
+					<span aria-hidden="true">·</span>
+					<a href="https://xernerx.com/license" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
+						License
+					</a>
+				</div>
 			</div>
 		</div>
 	);
