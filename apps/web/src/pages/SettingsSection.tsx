@@ -84,13 +84,22 @@ export function SettingsSection({
 	const [updateInfo, setUpdateInfo] = useState<UpdateStatusPayload | null>(null);
 	const [checkingUpdate, setCheckingUpdate] = useState(false);
 	const [applyingUpdate, setApplyingUpdate] = useState(false);
+	const [preUpdateBootId, setPreUpdateBootId] = useState<string | null>(null);
 
 	const loadUpdateStatus = async (fetchRemote = false) => {
 		if (!canManageSettings) return;
 		setCheckingUpdate(true);
 		try {
-			const res = await apiFetch<{ update: UpdateStatusPayload }>(`/api/v1/system/update${fetchRemote ? '?check=1' : ''}`);
+			const [res, health] = await Promise.all([
+				apiFetch<{ update: UpdateStatusPayload }>(`/api/v1/system/update${fetchRemote ? '?check=1' : ''}`),
+				fetch('/api/v1/health', { cache: 'no-store' })
+					.then((r) => (r.ok ? (r.json() as Promise<{ bootId?: string }>) : null))
+					.catch(() => null),
+			]);
 			setUpdateInfo(res.update);
+			if (health?.bootId) {
+				setPreUpdateBootId((prev) => prev || health.bootId || null);
+			}
 			if (res.update.updating) setApplyingUpdate(true);
 		} catch {
 			// ignore
@@ -99,9 +108,68 @@ export function SettingsSection({
 		}
 	};
 
+	useEffect(() => {
+		if (!applyingUpdate) return;
+		let cancelled = false;
+		let wentDown = false;
+		const startedAt = Date.now();
+		let initialBoot = preUpdateBootId;
+
+		const poll = setInterval(async () => {
+			if (cancelled) return;
+			if (Date.now() - startedAt > 240_000) {
+				clearInterval(poll);
+				setApplyingUpdate(false);
+				return;
+			}
+			try {
+				const h = await fetch('/api/v1/health', { cache: 'no-store' });
+				if (h.ok) {
+					const data = (await h.json().catch(() => ({}))) as { bootId?: string };
+					if (!initialBoot && data.bootId) {
+						initialBoot = data.bootId;
+					}
+					const bootChanged = Boolean(initialBoot && data.bootId && data.bootId !== initialBoot);
+					if (wentDown || bootChanged) {
+						clearInterval(poll);
+						window.location.reload();
+						return;
+					}
+					// Daemon still building — refresh live update log & check if build finished without restart
+					try {
+						const st = await apiFetch<{ update: UpdateStatusPayload }>('/api/v1/system/update');
+						if (!cancelled) {
+							setUpdateInfo(st.update);
+							if (!st.update.updating && Date.now() - startedAt > 5_000) {
+								clearInterval(poll);
+								setApplyingUpdate(false);
+							}
+						}
+					} catch {
+						wentDown = true;
+					}
+				} else {
+					wentDown = true;
+				}
+			} catch {
+				wentDown = true;
+			}
+		}, 2500);
+
+		return () => {
+			cancelled = true;
+			clearInterval(poll);
+		};
+	}, [applyingUpdate, preUpdateBootId]);
+
 	const triggerPanelUpdate = async (force = false) => {
 		setApplyingUpdate(true);
 		try {
+			const health = await fetch('/api/v1/health', { cache: 'no-store' })
+				.then((r) => (r.ok ? (r.json() as Promise<{ bootId?: string }>) : null))
+				.catch(() => null);
+			if (health?.bootId) setPreUpdateBootId(health.bootId);
+
 			const res = await apiFetch<{ ok: boolean; updated: boolean; message: string }>('/api/v1/system/update', {
 				method: 'POST',
 				body: JSON.stringify({ force }),
@@ -109,31 +177,7 @@ export function SettingsSection({
 			notify(res.ok ? 'ok' : 'err', res.message);
 			if (!res.updated) {
 				setApplyingUpdate(false);
-				return;
 			}
-			// Poll until restarted daemon comes back online, then reload cleanly
-			const startedAt = Date.now();
-			let wentDown = false;
-			const poll = setInterval(async () => {
-				if (Date.now() - startedAt > 180_000) {
-					clearInterval(poll);
-					setApplyingUpdate(false);
-					return;
-				}
-				try {
-					const h = await fetch('/api/v1/health', { cache: 'no-store' });
-					if (h.ok) {
-						if (wentDown || Date.now() - startedAt > 15_000) {
-							clearInterval(poll);
-							window.location.reload();
-						}
-					} else {
-						wentDown = true;
-					}
-				} catch {
-					wentDown = true;
-				}
-			}, 2500);
 		} catch (err) {
 			setApplyingUpdate(false);
 			notify('err', err instanceof Error ? err.message : 'Update failed');

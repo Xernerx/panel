@@ -12,7 +12,7 @@ export function VolumeMountEditor({ value, onChange }: { value: ProjectVolumeMou
 
 	useEffect(() => {
 		let active = true;
-		void apiFetch<{ volumes: VolumeSummary[] }>('/api/v1/resources/volumes')
+		void apiFetch<{ volumes: VolumeSummary[] }>('/api/v1/volumes')
 			.then((res) => {
 				if (active) setDockerVolumes((res.volumes || []).map((v) => v.name).sort());
 			})

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import os from 'node:os';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -23,11 +24,14 @@ export async function registerSystemRoutes(
 		headlessSupervisor: PulseHeadlessSupervisor;
 	}
 ): Promise<void> {
+	const bootId = crypto.randomUUID();
+
 	app.get('/api/v1/health', async () => {
 		return {
 			ok: true,
 			service: 'xernerx-panel',
 			version: deps.updater.getCurrentVersion(),
+			bootId,
 			timestamp: new Date().toISOString(),
 		};
 	});
