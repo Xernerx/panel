@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseDotEnv, serializeDotEnv, slugifyProjectName } from '../index.js';
+import { CreateProjectServiceInputSchema, CreateServiceDomainInputSchema, parseDotEnv, serializeDotEnv, slugifyProjectName } from '../index.js';
 
 describe('@xernerx/panel-shared', () => {
 	it('parses Vercel-style .env blocks including exports, quotes, comments, and multiline values', () => {
@@ -35,5 +35,48 @@ describe('@xernerx/panel-shared', () => {
 	it('slugifies project names safely', () => {
 		expect(slugifyProjectName('My Awesome App!!')).toBe('my-awesome-app');
 		expect(slugifyProjectName('   ')).toBe('project');
+	});
+
+	it('validates inline dockerfile/compose services and Cloudflare domain schemas', () => {
+		expect(
+			CreateProjectServiceInputSchema.safeParse({
+				name: 'custom-df',
+				kind: 'dockerfile',
+				inlineDockerfile: 'FROM alpine:3.20\nCMD ["sh"]\n',
+			}).success
+		).toBe(true);
+
+		expect(
+			CreateProjectServiceInputSchema.safeParse({
+				name: 'empty-df',
+				kind: 'dockerfile',
+				inlineDockerfile: '   ',
+			}).success
+		).toBe(false);
+
+		expect(
+			CreateProjectServiceInputSchema.safeParse({
+				name: 'inline-stack',
+				kind: 'compose',
+				inlineCompose: 'services:\n  web:\n    image: nginx:alpine\n',
+			}).success
+		).toBe(true);
+
+		expect(
+			CreateServiceDomainInputSchema.safeParse({
+				hostname: 'stremio.example.com',
+				zoneId: 'zone-1',
+				containerPort: 8080,
+				protocol: 'http',
+			}).success
+		).toBe(true);
+
+		expect(
+			CreateServiceDomainInputSchema.safeParse({
+				hostname: 'bad host name!',
+				zoneId: 'zone-1',
+				containerPort: 8080,
+			}).success
+		).toBe(false);
 	});
 });

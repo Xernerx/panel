@@ -2,7 +2,16 @@
 
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Cloud, Download, ExternalLink, Globe, Link2, Play, Radio, RefreshCw, Save, Server, Shield, Unlink, Users } from 'lucide-react';
-import type { PanelServerSettings, PanelUser, PulseHeadlessStatus, PulseLinkStatus } from '@xernerx/panel-shared';
+import type {
+	CloudflareAccount,
+	CloudflareTunnelStatus,
+	CloudflareTunnelSummary,
+	CloudflareZone,
+	PanelServerSettings,
+	PanelUser,
+	PulseHeadlessStatus,
+	PulseLinkStatus,
+} from '@xernerx/panel-shared';
 import { Badge, Button, Input } from '../components/suite/primitives';
 import { apiFetch } from '../lib/api';
 import { UsersSection } from './UsersSection';
@@ -41,6 +50,20 @@ export function SettingsSection({
 
 	const [currentPassword, setCurrentPassword] = useState('');
 	const [newPassword, setNewPassword] = useState('');
+
+	// Cloudflare Tunnel state
+	const [cfStatus, setCfStatus] = useState<CloudflareTunnelStatus | null>(null);
+	const [cfApiToken, setCfApiToken] = useState('');
+	const [cfAccounts, setCfAccounts] = useState<CloudflareAccount[]>([]);
+	const [cfZones, setCfZones] = useState<CloudflareZone[]>([]);
+	const [cfTunnelsByAccount, setCfTunnelsByAccount] = useState<Record<string, CloudflareTunnelSummary[]>>({});
+	const [cfAccountId, setCfAccountId] = useState('');
+	const [cfDefaultZoneId, setCfDefaultZoneId] = useState('');
+	const [cfSelectedTunnelId, setCfSelectedTunnelId] = useState('');
+	const [cfNewTunnelName, setCfNewTunnelName] = useState('');
+	const [cfExposePanelHost, setCfExposePanelHost] = useState('');
+	const [cfEditing, setCfEditing] = useState(false);
+	const [cfBusy, setCfBusy] = useState(false);
 
 	// Self-update state
 	interface UpdateStatusPayload {
@@ -120,9 +143,10 @@ export function SettingsSection({
 	const load = async () => {
 		if (!canManageSettings) return;
 		try {
-			const [res, sys] = await Promise.all([
+			const [res, sys, cfRes] = await Promise.all([
 				apiFetch<{ pulse: PulseLinkStatus; headless: PulseHeadlessStatus }>('/api/v1/pulse/status'),
 				apiFetch<{ settings: PanelServerSettings }>('/api/v1/system/info').catch(() => null),
+				apiFetch<{ status: CloudflareTunnelStatus }>('/api/v1/cloudflare/status').catch(() => null),
 			]);
 			setPulse(res.pulse);
 			setHeadless(res.headless);
@@ -130,10 +154,101 @@ export function SettingsSection({
 				setSettingsName(sys.settings.serverName || '');
 				setCloudflareDomain(sys.settings.cloudflareDomain || '');
 			}
-			setServerName((prev) => prev || sys?.settings?.serverName || res.pulse.config.serverName || '');
+			if (cfRes?.status) {
+				setCfStatus(cfRes.status);
+				setCfZones(cfRes.status.zones || []);
+				if (cfRes.status.accountId) setCfAccountId(cfRes.status.accountId);
+				if (cfRes.status.defaultZoneId) setCfDefaultZoneId(cfRes.status.defaultZoneId);
+				if (cfRes.status.exposePanelHost) setCfExposePanelHost(cfRes.status.exposePanelHost);
+			}
+			const resolvedName = sys?.settings?.serverName || res.pulse.config.serverName || '';
+			setServerName((prev) => prev || resolvedName);
+			setCfNewTunnelName((prev) => prev || (resolvedName ? `xernerx-${resolvedName.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}` : 'xernerx-panel'));
 			setPanelPublicUrl((prev) => prev || (sys?.settings?.cloudflareDomain ? `https://${sys.settings.cloudflareDomain}` : ''));
 		} catch (err) {
 			notify('err', err instanceof Error ? err.message : 'Failed to load settings');
+		}
+	};
+
+	const handleCfConnect = async (e: React.FormEvent) => {
+		e.preventDefault();
+		if (!cfApiToken.trim()) return;
+		setCfBusy(true);
+		try {
+			const res = await apiFetch<{
+				accounts: CloudflareAccount[];
+				zones: CloudflareZone[];
+				tunnelsByAccount: Record<string, CloudflareTunnelSummary[]>;
+				status: CloudflareTunnelStatus;
+			}>('/api/v1/cloudflare/connect', {
+				method: 'POST',
+				body: JSON.stringify({ apiToken: cfApiToken.trim() }),
+			});
+			setCfAccounts(res.accounts);
+			setCfZones(res.zones);
+			setCfTunnelsByAccount(res.tunnelsByAccount);
+			setCfStatus(res.status);
+			if (res.accounts[0]) setCfAccountId(res.accounts[0].id);
+			if (res.zones[0]) setCfDefaultZoneId(res.zones[0].id);
+			setCfApiToken('');
+			setCfEditing(true);
+			notify('ok', `Cloudflare connected (${res.zones.length} zone${res.zones.length === 1 ? '' : 's'} found)`);
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Cloudflare connection failed');
+		} finally {
+			setCfBusy(false);
+		}
+	};
+
+	const handleCfOpenReconfigure = async () => {
+		setCfBusy(true);
+		try {
+			const res = await apiFetch<{
+				accounts: CloudflareAccount[];
+				zones: CloudflareZone[];
+				tunnelsByAccount: Record<string, CloudflareTunnelSummary[]>;
+			}>('/api/v1/cloudflare/resources');
+			setCfAccounts(res.accounts);
+			setCfZones(res.zones);
+			setCfTunnelsByAccount(res.tunnelsByAccount);
+			if (!cfAccountId && res.accounts[0]) setCfAccountId(res.accounts[0].id);
+			if (!cfDefaultZoneId && res.zones[0]) setCfDefaultZoneId(res.zones[0].id);
+			if (cfStatus?.tunnelId) setCfSelectedTunnelId(cfStatus.tunnelId);
+			setCfEditing(true);
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Failed to load Cloudflare accounts');
+		} finally {
+			setCfBusy(false);
+		}
+	};
+
+	const handleCfSetupTunnel = async (e: React.FormEvent) => {
+		e.preventDefault();
+		if (!cfAccountId) return;
+		setCfBusy(true);
+		try {
+			const acc = cfAccounts.find((a) => a.id === cfAccountId);
+			const zone = cfZones.find((z) => z.id === cfDefaultZoneId);
+			const existingTunnel = (cfTunnelsByAccount[cfAccountId] || []).find((t) => t.id === cfSelectedTunnelId);
+			const res = await apiFetch<{ status: CloudflareTunnelStatus }>('/api/v1/cloudflare/tunnel/setup', {
+				method: 'POST',
+				body: JSON.stringify({
+					accountId: cfAccountId,
+					accountName: acc?.name,
+					defaultZoneId: zone?.id,
+					defaultZoneName: zone?.name,
+					tunnelId: cfSelectedTunnelId || undefined,
+					tunnelName: cfSelectedTunnelId ? existingTunnel?.name : cfNewTunnelName.trim() || undefined,
+					exposePanelHost: cfExposePanelHost.trim() || null,
+				}),
+			});
+			setCfStatus(res.status);
+			setCfEditing(false);
+			notify('ok', `Cloudflare Tunnel "${res.status.tunnelName || res.status.tunnelId}" is active!`);
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Failed to start Cloudflare Tunnel');
+		} finally {
+			setCfBusy(false);
 		}
 	};
 
@@ -340,6 +455,223 @@ export function SettingsSection({
 							<Save className="h-3.5 w-3.5" /> Save
 						</Button>
 					</form>
+
+					{/* Cloudflare Tunnels (Zero-Traefik) */}
+					<div className="py-6 space-y-4">
+						<div className="flex flex-wrap items-center justify-between gap-3">
+							<div>
+								<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
+									<Cloud className="h-4 w-4 text-(--accent)" /> Cloudflare Tunnels
+								</h3>
+								<p className="text-xs text-(--text-muted) mt-0.5">
+									Route public HTTPS domains directly to Docker services via one managed <code>xernerx-cloudflared</code> container — no Traefik or open router
+									ports.
+								</p>
+							</div>
+							{cfStatus && (
+								<Badge variant={cfStatus.configured && cfStatus.containerStatus === 'running' ? 'green' : cfStatus.configured ? 'orange' : 'muted'}>
+									{cfStatus.configured ? `cloudflared: ${cfStatus.containerStatus}` : 'Not configured'}
+								</Badge>
+							)}
+						</div>
+
+						{cfStatus?.configured && !cfEditing ? (
+							<div className="space-y-3">
+								<div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+									<div>
+										<div className="text-(--text-muted)">Tunnel</div>
+										<div className="font-mono font-semibold text-(--text)">{cfStatus.tunnelName || cfStatus.tunnelId}</div>
+									</div>
+									<div>
+										<div className="text-(--text-muted)">Default Zone</div>
+										<div className="font-mono text-(--text)">{cfStatus.defaultZoneName || cfStatus.zones[0]?.name || '—'}</div>
+									</div>
+									<div>
+										<div className="text-(--text-muted)">CNAME Target</div>
+										<div className="font-mono text-(--text) truncate">{cfStatus.tunnelCnameTarget}</div>
+									</div>
+									<div>
+										<div className="text-(--text-muted)">Active Service Domains</div>
+										<div className="font-semibold text-(--text)">{cfStatus.activeDomainsCount}</div>
+									</div>
+									{cfStatus.exposePanelHost && (
+										<div className="sm:col-span-2 text-(--text-muted)">
+											Panel UI Host:{' '}
+											<a href={`https://${cfStatus.exposePanelHost}`} target="_blank" rel="noreferrer" className="font-mono text-(--accent) hover:underline">
+												https://{cfStatus.exposePanelHost}
+											</a>
+										</div>
+									)}
+									{cfStatus.lastSyncedAt && (
+										<div className="sm:col-span-2 text-(--text-muted)">Last synced: {new Date(cfStatus.lastSyncedAt).toLocaleString()}</div>
+									)}
+									{cfStatus.lastError && <div className="sm:col-span-2 text-[var(--accent-red)] font-mono">{cfStatus.lastError}</div>}
+								</div>
+								<div className="flex flex-wrap gap-2">
+									<Button
+										size="sm"
+										variant="ghost"
+										loading={cfBusy}
+										onClick={async () => {
+											setCfBusy(true);
+											try {
+												const res = await apiFetch<{ status: CloudflareTunnelStatus }>('/api/v1/cloudflare/tunnel/sync', { method: 'POST' });
+												setCfStatus(res.status);
+												notify('ok', 'Synced Cloudflare Tunnel ingress & container attachments');
+											} catch (err) {
+												notify('err', err instanceof Error ? err.message : 'Sync failed');
+											} finally {
+												setCfBusy(false);
+											}
+										}}
+									>
+										<RefreshCw className="h-3.5 w-3.5" /> Sync Ingress
+									</Button>
+									<Button
+										size="sm"
+										variant="ghost"
+										loading={cfBusy}
+										onClick={async () => {
+											setCfBusy(true);
+											try {
+												const res = await apiFetch<{ status: CloudflareTunnelStatus }>('/api/v1/cloudflare/tunnel/restart', { method: 'POST' });
+												setCfStatus(res.status);
+												notify('ok', 'Restarted xernerx-cloudflared container');
+											} catch (err) {
+												notify('err', err instanceof Error ? err.message : 'Restart failed');
+											} finally {
+												setCfBusy(false);
+											}
+										}}
+									>
+										<Play className="h-3.5 w-3.5" /> Restart Tunnel
+									</Button>
+									<Button size="sm" variant="ghost" disabled={cfBusy} onClick={() => void handleCfOpenReconfigure()}>
+										Reconfigure
+									</Button>
+									<Button
+										size="sm"
+										variant="danger"
+										disabled={cfBusy}
+										onClick={async () => {
+											if (!window.confirm('Disconnect Cloudflare Tunnel and remove the local xernerx-cloudflared container?')) return;
+											setCfBusy(true);
+											try {
+												const res = await apiFetch<{ status: CloudflareTunnelStatus }>('/api/v1/cloudflare/disconnect', { method: 'POST' });
+												setCfStatus(res.status);
+												setCfAccounts([]);
+												notify('ok', 'Disconnected Cloudflare Tunnel');
+											} catch (err) {
+												notify('err', err instanceof Error ? err.message : 'Disconnect failed');
+											} finally {
+												setCfBusy(false);
+											}
+										}}
+									>
+										<Unlink className="h-3.5 w-3.5" /> Disconnect
+									</Button>
+								</div>
+							</div>
+						) : cfEditing && cfAccounts.length > 0 ? (
+							<form onSubmit={handleCfSetupTunnel} className="space-y-3">
+								<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+									<div className="space-y-1">
+										<label className="text-[11px] font-semibold text-(--text-muted)">Cloudflare Account</label>
+										<select
+											value={cfAccountId}
+											onChange={(e) => {
+												setCfAccountId(e.target.value);
+												setCfSelectedTunnelId('');
+											}}
+											className="h-10 w-full rounded-2xl border border-(--border)/15 bg-(--background)/80 px-3 text-sm text-(--text) outline-none focus:border-(--accent)"
+										>
+											{cfAccounts.map((a) => (
+												<option key={a.id} value={a.id}>
+													{a.name}
+												</option>
+											))}
+										</select>
+									</div>
+									<div className="space-y-1">
+										<label className="text-[11px] font-semibold text-(--text-muted)">Default Domain Zone</label>
+										<select
+											value={cfDefaultZoneId}
+											onChange={(e) => setCfDefaultZoneId(e.target.value)}
+											className="h-10 w-full rounded-2xl border border-(--border)/15 bg-(--background)/80 px-3 font-mono text-sm text-(--text) outline-none focus:border-(--accent)"
+										>
+											{cfZones.map((z) => (
+												<option key={z.id} value={z.id}>
+													{z.name}
+												</option>
+											))}
+										</select>
+									</div>
+									<div className="space-y-1">
+										<label className="text-[11px] font-semibold text-(--text-muted)">Tunnel</label>
+										<select
+											value={cfSelectedTunnelId}
+											onChange={(e) => setCfSelectedTunnelId(e.target.value)}
+											className="h-10 w-full rounded-2xl border border-(--border)/15 bg-(--background)/80 px-3 text-sm text-(--text) outline-none focus:border-(--accent)"
+										>
+											<option value="">+ Create new tunnel automatically</option>
+											{(cfTunnelsByAccount[cfAccountId] || []).map((t) => (
+												<option key={t.id} value={t.id}>
+													Existing: {t.name} ({t.status || 'active'})
+												</option>
+											))}
+										</select>
+									</div>
+									{!cfSelectedTunnelId && (
+										<div className="space-y-1">
+											<label className="text-[11px] font-semibold text-(--text-muted)">New Tunnel Name</label>
+											<Input
+												value={cfNewTunnelName}
+												onChange={(e) => setCfNewTunnelName(e.target.value)}
+												placeholder="xernerx-my-server"
+												className="font-mono"
+											/>
+										</div>
+									)}
+									<div className="sm:col-span-2 space-y-1">
+										<label className="text-[11px] font-semibold text-(--text-muted)">Optional: Expose Panel UI (:4060) via this Tunnel</label>
+										<Input
+											value={cfExposePanelHost}
+											onChange={(e) => setCfExposePanelHost(e.target.value)}
+											placeholder="e.g. panel.yourdomain.com (leave blank to skip)"
+											className="font-mono"
+										/>
+									</div>
+								</div>
+								<div className="flex gap-2">
+									<Button type="button" size="sm" variant="ghost" onClick={() => setCfEditing(false)}>
+										Cancel
+									</Button>
+									<Button type="submit" size="sm" loading={cfBusy}>
+										<Cloud className="h-3.5 w-3.5" /> {cfBusy ? 'Starting Tunnel...' : 'Save & Start Tunnel'}
+									</Button>
+								</div>
+							</form>
+						) : (
+							<form onSubmit={handleCfConnect} className="space-y-2.5">
+								<div className="flex flex-wrap gap-2">
+									<Input
+										required
+										type="password"
+										value={cfApiToken}
+										onChange={(e) => setCfApiToken(e.target.value)}
+										placeholder="Cloudflare API Token (encrypted in vault)"
+										className="flex-1 min-w-[240px] font-mono"
+									/>
+									<Button type="submit" size="sm" loading={cfBusy}>
+										<Link2 className="h-3.5 w-3.5" /> {cfBusy ? 'Verifying...' : 'Verify & Connect'}
+									</Button>
+								</div>
+								<p className="text-[11px] text-(--text-muted)">
+									Create a Custom API Token in Cloudflare with <code>Account → Cloudflare Tunnel → Edit</code> and <code>Zone → DNS → Edit</code>.
+								</p>
+							</form>
+						)}
+					</div>
 
 					{/* Xernerx Pulse Master Link */}
 					<div className="py-6 space-y-4">

@@ -265,6 +265,7 @@ export class DockerodeAdapter implements DockerAdapter {
 				Binds: binds.length > 0 ? binds : undefined,
 				RestartPolicy: { Name: options.restartPolicy || 'unless-stopped' },
 				NetworkMode: options.networkName || undefined,
+				ExtraHosts: options.extraHosts && options.extraHosts.length > 0 ? options.extraHosts : undefined,
 			},
 			NetworkingConfig: options.networkName
 				? {
@@ -658,5 +659,25 @@ export class DockerodeAdapter implements DockerAdapter {
 		if (res.exitCode !== 0) {
 			throw new Error(res.stderr.toString('utf8').trim() || `Failed to delete "${absPath}"`);
 		}
+	}
+
+	public async putContainerArchive(containerId: string, targetDir: string, tarBuffer: Buffer): Promise<void> {
+		const absDir = '/' + targetDir.replace(/^\/+/, '');
+		await this.execRaw(containerId, ['mkdir', '-p', absDir]).catch(() => {});
+		await this.docker.getContainer(containerId).putArchive(tarBuffer, { path: absDir });
+	}
+
+	public async getContainerArchive(containerId: string, targetPath: string): Promise<Buffer> {
+		const absPath = '/' + targetPath.replace(/^\/+/, '');
+		const stream = (await this.docker.getContainer(containerId).getArchive({ path: absPath })) as unknown as NodeJS.ReadableStream;
+		const chunks: Buffer[] = [];
+		await new Promise<void>((resolve, reject) => {
+			stream.on('data', (chunk: Buffer | string) => {
+				chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+			});
+			stream.on('error', reject);
+			stream.on('end', () => resolve());
+		});
+		return Buffer.concat(chunks);
 	}
 }

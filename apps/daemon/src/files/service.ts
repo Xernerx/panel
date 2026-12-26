@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import type { FileContentResponse, FileEntry, FileListResponse, FileRoot } from '@xernerx/panel-shared';
 import type { DockerAdapter } from '../docker/adapter.js';
 import type { GitDeployEngine } from '../git/engine.js';
+import { ArchiveSecurityError, createTarArchive, createTarGzArchive, extractArchiveEntries, type ArchiveEntry } from './archive.js';
 
 const MAX_EDIT_BYTES = 2 * 1024 * 1024;
 const BLOCKED_SEGMENTS = new Set([
@@ -15,6 +17,8 @@ const BLOCKED_SEGMENTS = new Set([
 	'pulse-link.json',
 	'panel-services.json',
 	'panel-projects.json',
+	'cloudflare-config.json',
+	'cloudflare-domains.json',
 ]);
 
 export class PathAccessError extends Error {
@@ -72,7 +76,7 @@ export class FileBrowserService {
 				kind: 'project',
 				projectId: service.projectId,
 			});
-			if (service.kind === 'git') {
+			if (service.kind === 'git' || service.kind === 'dockerfile' || service.kind === 'compose') {
 				roots.push({
 					id: `service:${service.id}`,
 					label: `${prefix} (Workspace)`,
@@ -151,7 +155,7 @@ export class FileBrowserService {
 			const serviceId = rootId.slice('service:'.length);
 			const service = this.gitEngine.getService(serviceId);
 			if (!service) throw new PathAccessError(`Service root "${rootId}" not found`, 404);
-			const dir = this.gitEngine.getServiceDir(service.projectId, service.id);
+			const dir = this.gitEngine.getServiceWorkspaceDir(service.projectId, service.id, service.kind);
 			fs.mkdirSync(dir, { recursive: true });
 			return fs.realpathSync(dir);
 		}
@@ -387,5 +391,105 @@ export class FileBrowserService {
 			throw new PathAccessError('Cannot delete root directory');
 		}
 		fs.rmSync(absPath, { recursive: true, force: true });
+	}
+
+	public async extractArchive(rootId: string, targetDir: string, filename: string, archiveBuffer: Buffer): Promise<{ extractedFiles: number; extractedDirs: number }> {
+		let entries: ArchiveEntry[];
+		try {
+			entries = extractArchiveEntries(filename, archiveBuffer, BLOCKED_SEGMENTS);
+		} catch (err) {
+			if (err instanceof ArchiveSecurityError) {
+				throw new PathAccessError(err.message, err.statusCode);
+			}
+			throw err;
+		}
+
+		const extractedFiles = entries.filter((e) => e.kind === 'file').length;
+		const extractedDirs = entries.filter((e) => e.kind === 'directory').length;
+
+		if (rootId.startsWith('container:')) {
+			const serviceId = rootId.slice('container:'.length);
+			const containerId = await this.resolveServiceContainerId(serviceId);
+			const normDir = normalizeContainerRelPath(targetDir);
+			const cleanTar = createTarArchive(entries);
+			await this.docker.putContainerArchive(containerId, normDir, cleanTar);
+			return { extractedFiles, extractedDirs };
+		}
+
+		// Validate target directory and EVERY destination entry before writing anything
+		const { normalizedRel: baseTargetRel } = this.resolveSafePath(rootId, targetDir, { mustExist: false });
+		const resolvedWrites: Array<{ kind: 'file' | 'directory'; absPath: string; content?: Buffer }> = [];
+		for (const entry of entries) {
+			const combinedRel = baseTargetRel ? `${baseTargetRel}/${entry.path}` : entry.path;
+			const resolved = this.resolveSafePath(rootId, combinedRel, { mustExist: false });
+			resolvedWrites.push({ kind: entry.kind, absPath: resolved.absPath, content: entry.content });
+		}
+
+		// Perform writes only after all entries pass validation
+		const targetResolved = this.resolveSafePath(rootId, targetDir, { mustExist: false });
+		fs.mkdirSync(targetResolved.absPath, { recursive: true });
+		for (const item of resolvedWrites) {
+			if (item.kind === 'directory') {
+				fs.mkdirSync(item.absPath, { recursive: true });
+			} else {
+				fs.mkdirSync(path.dirname(item.absPath), { recursive: true });
+				fs.writeFileSync(item.absPath, item.content ?? Buffer.alloc(0));
+			}
+		}
+
+		return { extractedFiles, extractedDirs };
+	}
+
+	public async createArchive(rootId: string, relPath = ''): Promise<{ filename: string; buffer: Buffer }> {
+		if (rootId.startsWith('container:')) {
+			const serviceId = rootId.slice('container:'.length);
+			const containerId = await this.resolveServiceContainerId(serviceId);
+			const norm = normalizeContainerRelPath(relPath);
+			const tarBuf = await this.docker.getContainerArchive(containerId, norm || '');
+			const gz = zlib.gzipSync(tarBuf);
+			const baseName = norm ? path.posix.basename(norm) : 'container-root';
+			return { filename: `${baseName.replace(/[^a-zA-Z0-9._-]/g, '_')}.tar.gz`, buffer: gz };
+		}
+
+		const { absPath, normalizedRel } = this.resolveSafePath(rootId, relPath, { mustExist: true });
+		const stat = fs.statSync(absPath);
+		const entries: ArchiveEntry[] = [];
+
+		if (stat.isFile()) {
+			entries.push({
+				path: path.basename(absPath),
+				kind: 'file',
+				content: fs.readFileSync(absPath),
+				mtimeMs: stat.mtimeMs,
+			});
+			return { filename: `${path.basename(absPath)}.tar.gz`, buffer: createTarGzArchive(entries) };
+		}
+
+		const walk = (dirAbs: string, relPrefix: string): void => {
+			const items = fs.readdirSync(dirAbs, { withFileTypes: true });
+			for (const item of items) {
+				if (BLOCKED_SEGMENTS.has(item.name.toLowerCase())) continue;
+				if (relPrefix === '' && normalizedRel === '' && item.name === '.git') continue;
+				const full = path.join(dirAbs, item.name);
+				const st = fs.lstatSync(full);
+				if (st.isSymbolicLink()) continue;
+				const entryRel = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+				if (st.isDirectory()) {
+					entries.push({ path: entryRel, kind: 'directory', mtimeMs: st.mtimeMs });
+					walk(full, entryRel);
+				} else if (st.isFile()) {
+					entries.push({
+						path: entryRel,
+						kind: 'file',
+						content: fs.readFileSync(full),
+						mtimeMs: st.mtimeMs,
+					});
+				}
+			}
+		};
+
+		walk(absPath, '');
+		const archiveBase = normalizedRel ? path.posix.basename(normalizedRel) : rootId.replace(/[^a-zA-Z0-9._-]/g, '_');
+		return { filename: `${archiveBase}.tar.gz`, buffer: createTarGzArchive(entries) };
 	}
 }

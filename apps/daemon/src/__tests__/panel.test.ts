@@ -3,9 +3,12 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
+import { CLOUDFLARED_CONTAINER_NAME, CLOUDFLARE_TUNNEL_NETWORK, type FetchLike } from '../cloudflare/service.js';
 import { demuxDockerLogBuffer } from '../docker/adapter.js';
 import { MockDockerAdapter } from '../docker/mock-adapter.js';
+import { createTarGzArchive, parseTarArchive } from '../files/archive.js';
 import { createPanelServer, type PanelServerInstance } from '../server.js';
 
 const tempDirs: string[] = [];
@@ -532,5 +535,454 @@ describe('Xernerx Panel Daemon', () => {
 		});
 		expect(throttledLogin.statusCode).toBe(429);
 		expect(throttledLogin.headers['retry-after']).toBeDefined();
+	});
+
+	it('manages Cloudflare Tunnels (zero-Traefik), DNS CNAMEs, ingress reconciliation, and service deletion cleanup', async () => {
+		const dataDir = makeTempDir('xernerx-panel-cf-');
+		const mountDir = makeTempDir('xernerx-panel-cf-mount-');
+		fs.writeFileSync(path.join(mountDir, 'cloudflare-config.json'), '{}');
+		fs.writeFileSync(path.join(mountDir, 'cloudflare-domains.json'), '[]');
+
+		const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+		const dnsRecords = new Map<string, { id: string; name: string; content: string }>();
+		let lastIngress: Array<Record<string, unknown>> = [];
+
+		const mockCfFetch: FetchLike = async (input, init) => {
+			const url = String(input);
+			const method = (init?.method || 'GET').toUpperCase();
+			const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+			calls.push({ method, url, body });
+
+			const jsonRes = (result: unknown, status = 200) =>
+				new Response(JSON.stringify({ success: true, result }), {
+					status,
+					headers: { 'content-type': 'application/json' },
+				});
+
+			if (url.includes('/accounts?')) return jsonRes([{ id: 'acc-1', name: 'Xernerx Account' }]);
+			if (url.includes('/zones?')) return jsonRes([{ id: 'zone-1', name: 'example.com', status: 'active' }]);
+			if (method === 'GET' && url.includes('/accounts/acc-1/cfd_tunnel?')) return jsonRes([]);
+			if (method === 'POST' && url.endsWith('/accounts/acc-1/cfd_tunnel')) {
+				return jsonRes({ id: 'tun-123', name: (body as { name: string }).name });
+			}
+			if (method === 'GET' && url.endsWith('/accounts/acc-1/cfd_tunnel/tun-123/token')) {
+				return jsonRes('mock-cloudflared-tunnel-token-xyz');
+			}
+			if (method === 'PUT' && url.endsWith('/accounts/acc-1/cfd_tunnel/tun-123/configurations')) {
+				lastIngress = ((body as { config: { ingress: Array<Record<string, unknown>> } }).config.ingress || []) as Array<Record<string, unknown>>;
+				return jsonRes({ config: { ingress: lastIngress } });
+			}
+			if (method === 'GET' && url.includes('/zones/zone-1/dns_records')) {
+				return jsonRes([]);
+			}
+			if (method === 'POST' && url.endsWith('/zones/zone-1/dns_records')) {
+				const rec = body as { name: string; content: string };
+				const id = `dns-${dnsRecords.size + 1}`;
+				dnsRecords.set(id, { id, name: rec.name, content: rec.content });
+				return jsonRes({ id, ...rec });
+			}
+			if (method === 'DELETE' && url.includes('/zones/zone-1/dns_records/')) {
+				const id = url.split('/').pop()!;
+				dnsRecords.delete(id);
+				return jsonRes({ id });
+			}
+			return new Response(JSON.stringify({ success: false, errors: [{ message: `Unhandled ${method} ${url}` }] }), { status: 404 });
+		};
+
+		const mockDocker = new MockDockerAdapter();
+		const panel = await createPanelServer({
+			config: {
+				dataDir,
+				mountRoots: [{ id: 'mount:0:cf', label: 'CF', absPath: mountDir }],
+				autoPulseHeadless: false,
+				logger: false,
+			},
+			dockerAdapter: mockDocker,
+			dryRunDocker: true,
+			cloudflareFetch: mockCfFetch,
+		});
+		servers.push(panel);
+
+		// Bootstrap owner session
+		const verifyRes = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/setup/verify-ssh',
+			payload: { username: 'root', password: panel.auth.fallbackBootstrapSecret },
+		});
+		const { bootstrapToken } = verifyRes.json() as { bootstrapToken: string };
+		await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/setup/create-owner',
+			headers: { authorization: `Bearer ${bootstrapToken}` },
+			payload: { authType: 'local', username: 'owner', password: 'CfOwnerPass1!' },
+		});
+		const completeRes = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/setup/complete',
+			headers: { authorization: `Bearer ${bootstrapToken}` },
+			payload: { serverName: 'cf-node', pulseMode: 'localhost' },
+		});
+		const ownerHeaders = { authorization: `Bearer ${(completeRes.json() as { token: string }).token}` };
+
+		// Step 1: Connect Cloudflare API token
+		const connectRes = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/cloudflare/connect',
+			headers: ownerHeaders,
+			payload: { apiToken: 'cf-super-secret-api-token-123456' },
+		});
+		expect(connectRes.statusCode).toBe(200);
+		const connectJson = connectRes.json() as { accounts: Array<{ id: string }>; zones: Array<{ id: string; name: string }> };
+		expect(connectJson.accounts[0]?.id).toBe('acc-1');
+		expect(connectJson.zones[0]?.name).toBe('example.com');
+
+		// Verify API token is encrypted on disk
+		const rawCfCfg = fs.readFileSync(path.join(dataDir, 'cloudflare-config.json'), 'utf8');
+		expect(rawCfCfg).not.toContain('cf-super-secret-api-token-123456');
+
+		// Step 2: Setup managed cloudflared tunnel
+		const setupRes = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/cloudflare/tunnel/setup',
+			headers: ownerHeaders,
+			payload: {
+				accountId: 'acc-1',
+				accountName: 'Xernerx Account',
+				defaultZoneId: 'zone-1',
+				defaultZoneName: 'example.com',
+				tunnelName: 'xernerx-cf-node',
+			},
+		});
+		expect(setupRes.statusCode).toBe(200);
+		const setupJson = setupRes.json() as { status: { configured: boolean; tunnelId: string; containerStatus: string } };
+		expect(setupJson.status.configured).toBe(true);
+		expect(setupJson.status.tunnelId).toBe('tun-123');
+		expect(setupJson.status.containerStatus).toBe('running');
+
+		const containers = await mockDocker.listContainers(true);
+		const cfContainer = containers.find((c) => c.name === CLOUDFLARED_CONTAINER_NAME);
+		expect(cfContainer).toBeDefined();
+		expect(cfContainer?.networks).toContain(CLOUDFLARE_TUNNEL_NETWORK);
+
+		// Create project + two services (stremio & asf)
+		const proj = await panel.gitEngine.createProject({ name: 'media' });
+		const stremio = panel.gitEngine.createService(proj.id, {
+			name: 'stremio',
+			kind: 'image',
+			image: 'tsaridas/stremio-docker:v1.2.16',
+			branch: 'main',
+			rootDir: '.',
+			buildMode: 'auto',
+			command: [],
+			ports: [],
+			volumes: [],
+			restartPolicy: 'unless-stopped',
+			autoDeployWebhook: false,
+			initialEnv: [],
+			deployNow: false,
+		});
+		const asf = panel.gitEngine.createService(proj.id, {
+			name: 'asf',
+			kind: 'image',
+			image: 'justarchi/archisteamfarm:latest',
+			branch: 'main',
+			rootDir: '.',
+			buildMode: 'auto',
+			command: [],
+			ports: [],
+			volumes: [],
+			restartPolicy: 'unless-stopped',
+			autoDeployWebhook: false,
+			initialEnv: [],
+			deployNow: false,
+		});
+
+		// Deploy stremio first so its container exists
+		const dep = panel.gitEngine.triggerDeploy(stremio.id, 'manual');
+		for (let i = 0; i < 40; i += 1) {
+			const rec = panel.gitEngine.getDeployment(dep.id);
+			if (rec && (rec.status === 'running' || rec.status === 'failed')) break;
+			await new Promise((r) => setTimeout(r, 30));
+		}
+
+		// Attach domains to both services
+		const d1Res = await panel.app.inject({
+			method: 'POST',
+			url: `/api/v1/services/${stremio.id}/domains`,
+			headers: ownerHeaders,
+			payload: { hostname: 'stremio.example.com', zoneId: 'zone-1', containerPort: 8080, protocol: 'http' },
+		});
+		expect(d1Res.statusCode).toBe(201);
+
+		const d2Res = await panel.app.inject({
+			method: 'POST',
+			url: `/api/v1/services/${asf.id}/domains`,
+			headers: ownerHeaders,
+			payload: { hostname: 'asf.example.com', zoneId: 'zone-1', containerPort: 1242, protocol: 'http' },
+		});
+		expect(d2Res.statusCode).toBe(201);
+
+		// Verify stremio container joined xernerx-tunnel network
+		const stremioContainer = (await mockDocker.listContainers(true)).find((c) => c.name === stremio.containerName);
+		expect(stremioContainer?.networks).toContain(CLOUDFLARE_TUNNEL_NETWORK);
+
+		// Verify ingress rules contain both services + mandatory 404 catch-all
+		expect(lastIngress.some((r) => r.hostname === 'stremio.example.com' && r.service === `http://${stremio.containerName}:8080`)).toBe(true);
+		expect(lastIngress.some((r) => r.hostname === 'asf.example.com' && r.service === `http://${asf.containerName}:1242`)).toBe(true);
+		expect(lastIngress[lastIngress.length - 1]).toEqual({ service: 'http_status:404' });
+		expect(dnsRecords.size).toBe(2);
+
+		// Delete asf service -> DNS CNAME cleaned up and ingress reconciled
+		const delSvcRes = await panel.app.inject({
+			method: 'DELETE',
+			url: `/api/v1/services/${asf.id}`,
+			headers: ownerHeaders,
+		});
+		expect(delSvcRes.statusCode).toBe(200);
+		expect(dnsRecords.size).toBe(1);
+		expect(lastIngress.some((r) => r.hostname === 'asf.example.com')).toBe(false);
+		expect(lastIngress.some((r) => r.hostname === 'stremio.example.com')).toBe(true);
+		expect(lastIngress[lastIngress.length - 1]).toEqual({ service: 'http_status:404' });
+
+		// FileBrowser blocks cloudflare-config.json & cloudflare-domains.json
+		for (const f of ['cloudflare-config.json', 'cloudflare-domains.json']) {
+			const res = await panel.app.inject({
+				method: 'GET',
+				url: `/api/v1/files/read?rootId=${encodeURIComponent('mount:0:cf')}&path=${encodeURIComponent(f)}`,
+				headers: ownerHeaders,
+			});
+			expect(res.statusCode).toBe(403);
+		}
+	});
+
+	it('supports editable service settings (configDirtySince), inline Dockerfile/Compose deploys, and secure archive upload/download', async () => {
+		const dataDir = makeTempDir('xernerx-panel-phases234-');
+		const mockDocker = new MockDockerAdapter();
+		const panel = await createPanelServer({
+			config: { dataDir, autoPulseHeadless: false, logger: false },
+			dockerAdapter: mockDocker,
+			dryRunDocker: true,
+		});
+		servers.push(panel);
+
+		// Setup owner
+		const verifyRes = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/setup/verify-ssh',
+			payload: { username: 'root', password: panel.auth.fallbackBootstrapSecret },
+		});
+		const { bootstrapToken } = verifyRes.json() as { bootstrapToken: string };
+		await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/setup/create-owner',
+			headers: { authorization: `Bearer ${bootstrapToken}` },
+			payload: { authType: 'local', username: 'owner', password: 'PhaseOwner1!' },
+		});
+		const completeRes = await panel.app.inject({
+			method: 'POST',
+			url: '/api/v1/setup/complete',
+			headers: { authorization: `Bearer ${bootstrapToken}` },
+			payload: { serverName: 'dev-node', pulseMode: 'localhost' },
+		});
+		const ownerHeaders = { authorization: `Bearer ${(completeRes.json() as { token: string }).token}` };
+
+		const proj = await panel.gitEngine.createProject({ name: 'apps' });
+
+		// Phase 3: Create & deploy inline Dockerfile service
+		const dfCreate = await panel.app.inject({
+			method: 'POST',
+			url: `/api/v1/projects/${proj.id}/services`,
+			headers: ownerHeaders,
+			payload: {
+				name: 'custom-df',
+				kind: 'dockerfile',
+				inlineDockerfile: 'FROM alpine:3.20\nCMD ["sleep", "3600"]\n',
+				ports: [{ hostPort: 8091, containerPort: 80, protocol: 'tcp' }],
+				volumes: [{ source: 'df-data', target: '/data', readOnly: false }],
+				restartPolicy: 'unless-stopped',
+				deployNow: true,
+			},
+		});
+		expect(dfCreate.statusCode).toBe(201);
+		const { service: dfSvc, deployment: dfDep } = dfCreate.json() as {
+			service: { id: string; configDirtySince: string | null };
+			deployment: { id: string };
+		};
+		for (let i = 0; i < 40; i += 1) {
+			const rec = panel.gitEngine.getDeployment(dfDep.id);
+			if (rec && (rec.status === 'running' || rec.status === 'failed')) break;
+			await new Promise((r) => setTimeout(r, 30));
+		}
+		expect(panel.gitEngine.getDeployment(dfDep.id)?.status).toBe('running');
+		expect(panel.gitEngine.getService(dfSvc.id)?.configDirtySince).toBeNull();
+
+		// Workspace root is exposed for inline Dockerfile service
+		const readDf = await panel.app.inject({
+			method: 'GET',
+			url: `/api/v1/files/read?rootId=${encodeURIComponent(`service:${dfSvc.id}`)}&path=Dockerfile`,
+			headers: ownerHeaders,
+		});
+		expect(readDf.statusCode).toBe(200);
+		expect((readDf.json() as { content: string }).content).toContain('FROM alpine:3.20');
+
+		// Phase 3: Create & deploy inline Compose service
+		const compCreate = await panel.app.inject({
+			method: 'POST',
+			url: `/api/v1/projects/${proj.id}/services`,
+			headers: ownerHeaders,
+			payload: {
+				name: 'custom-comp',
+				kind: 'compose',
+				inlineCompose: 'services:\n  web:\n    image: nginx:alpine\n',
+				deployNow: true,
+			},
+		});
+		expect(compCreate.statusCode).toBe(201);
+		const { deployment: compDep } = compCreate.json() as { deployment: { id: string } };
+		for (let i = 0; i < 40; i += 1) {
+			const rec = panel.gitEngine.getDeployment(compDep.id);
+			if (rec && (rec.status === 'running' || rec.status === 'failed')) break;
+			await new Promise((r) => setTimeout(r, 30));
+		}
+		expect(panel.gitEngine.getDeployment(compDep.id)?.status).toBe('running');
+
+		// Phase 2: PATCH service ports/volumes/restartPolicy -> sets configDirtySince; redeploy clears it
+		const patchRes = await panel.app.inject({
+			method: 'PATCH',
+			url: `/api/v1/services/${dfSvc.id}`,
+			headers: ownerHeaders,
+			payload: {
+				ports: [{ hostPort: 8092, containerPort: 8080, protocol: 'tcp' }],
+				volumes: [{ source: 'df-data-v2', target: '/app/data', readOnly: true }],
+				restartPolicy: 'always',
+			},
+		});
+		expect(patchRes.statusCode).toBe(200);
+		const patched = (patchRes.json() as { service: { configDirtySince: string | null; ports: Array<{ hostPort: number }>; restartPolicy: string } }).service;
+		expect(patched.configDirtySince).toBeTruthy();
+		expect(patched.ports[0]?.hostPort).toBe(8092);
+		expect(patched.restartPolicy).toBe('always');
+
+		const redeployRes = await panel.app.inject({
+			method: 'POST',
+			url: `/api/v1/services/${dfSvc.id}/deploy`,
+			headers: ownerHeaders,
+		});
+		expect(redeployRes.statusCode).toBe(202);
+		const { deployment: redep } = redeployRes.json() as { deployment: { id: string } };
+		for (let i = 0; i < 40; i += 1) {
+			const rec = panel.gitEngine.getDeployment(redep.id);
+			if (rec && (rec.status === 'running' || rec.status === 'failed')) break;
+			await new Promise((r) => setTimeout(r, 30));
+		}
+		expect(panel.gitEngine.getService(dfSvc.id)?.configDirtySince).toBeNull();
+
+		// Phase 4: Archive upload/extract (.tar.gz), zip-slip block (403), and folder .tar.gz download
+		const buildMultipart = (filename: string, buf: Buffer) => {
+			const boundary = '----XernerxTestBoundary';
+			const head = Buffer.from(
+				`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
+				'utf8'
+			);
+			const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+			return {
+				payload: Buffer.concat([head, buf, tail]),
+				contentType: `multipart/form-data; boundary=${boundary}`,
+			};
+		};
+
+		const goodTarGz = createTarGzArchive([
+			{ path: 'config', kind: 'directory' },
+			{ path: 'config/ASF.json', kind: 'file', content: Buffer.from('{"IPC":true}', 'utf8') },
+			{ path: 'config/bot.json', kind: 'file', content: Buffer.from('{"Enabled":true}', 'utf8') },
+		]);
+		const mpGood = buildMultipart('asf-config.tar.gz', goodTarGz);
+		const uploadOk = await panel.app.inject({
+			method: 'POST',
+			url: `/api/v1/files/upload-archive?rootId=${encodeURIComponent(`service:${dfSvc.id}`)}&dir=imported`,
+			headers: { ...ownerHeaders, 'content-type': mpGood.contentType },
+			payload: mpGood.payload,
+		});
+		expect(uploadOk.statusCode).toBe(201);
+		expect((uploadOk.json() as { extractedFiles: number }).extractedFiles).toBe(2);
+
+		const readExtracted = await panel.app.inject({
+			method: 'GET',
+			url: `/api/v1/files/read?rootId=${encodeURIComponent(`service:${dfSvc.id}`)}&path=imported/config/ASF.json`,
+			headers: ownerHeaders,
+		});
+		expect(readExtracted.statusCode).toBe(200);
+		expect((readExtracted.json() as { content: string }).content).toBe('{"IPC":true}');
+
+		// Valid .zip archive upload & extract (Deflate compressed)
+		const buildSingleFileZip = (entryName: string, content: Buffer): Buffer => {
+			const nameBuf = Buffer.from(entryName, 'utf8');
+			const compressed = zlib.deflateRawSync(content);
+			const local = Buffer.alloc(30 + nameBuf.length);
+			local.writeUInt32LE(0x04034b50, 0);
+			local.writeUInt16LE(20, 4);
+			local.writeUInt16LE(8, 8); // deflate
+			local.writeUInt32LE(compressed.length, 18);
+			local.writeUInt32LE(content.length, 22);
+			local.writeUInt16LE(nameBuf.length, 26);
+			nameBuf.copy(local, 30);
+
+			const cdOffset = local.length + compressed.length;
+			const cd = Buffer.alloc(46 + nameBuf.length);
+			cd.writeUInt32LE(0x02014b50, 0);
+			cd.writeUInt16LE(20, 4);
+			cd.writeUInt16LE(20, 6);
+			cd.writeUInt16LE(8, 10); // deflate
+			cd.writeUInt32LE(compressed.length, 20);
+			cd.writeUInt32LE(content.length, 24);
+			cd.writeUInt16LE(nameBuf.length, 28);
+			cd.writeUInt32LE(0, 42);
+			nameBuf.copy(cd, 46);
+
+			const eocd = Buffer.alloc(22);
+			eocd.writeUInt32LE(0x06054b50, 0);
+			eocd.writeUInt16LE(1, 8);
+			eocd.writeUInt16LE(1, 10);
+			eocd.writeUInt32LE(cd.length, 12);
+			eocd.writeUInt32LE(cdOffset, 16);
+
+			return Buffer.concat([local, compressed, cd, eocd]);
+		};
+		const mpZip = buildMultipart('bundle.zip', buildSingleFileZip('nested/hello.txt', Buffer.from('hello from zip', 'utf8')));
+		const uploadZip = await panel.app.inject({
+			method: 'POST',
+			url: `/api/v1/files/upload-archive?rootId=${encodeURIComponent(`service:${dfSvc.id}`)}&dir=zipped`,
+			headers: { ...ownerHeaders, 'content-type': mpZip.contentType },
+			payload: mpZip.payload,
+		});
+		expect(uploadZip.statusCode).toBe(201);
+		const readZipped = await panel.app.inject({
+			method: 'GET',
+			url: `/api/v1/files/read?rootId=${encodeURIComponent(`service:${dfSvc.id}`)}&path=zipped/nested/hello.txt`,
+			headers: ownerHeaders,
+		});
+		expect(readZipped.statusCode).toBe(200);
+		expect((readZipped.json() as { content: string }).content).toBe('hello from zip');
+
+		// Zip-slip traversal archive MUST be rejected with 403
+		const evilTarGz = createTarGzArchive([{ path: '../escaped.txt', kind: 'file', content: Buffer.from('pwned', 'utf8') }]);
+		const mpEvil = buildMultipart('evil.tar.gz', evilTarGz);
+		const uploadEvil = await panel.app.inject({
+			method: 'POST',
+			url: `/api/v1/files/upload-archive?rootId=${encodeURIComponent(`service:${dfSvc.id}`)}&dir=imported`,
+			headers: { ...ownerHeaders, 'content-type': mpEvil.contentType },
+			payload: mpEvil.payload,
+		});
+		expect(uploadEvil.statusCode).toBe(403);
+
+		// Folder download (.tar.gz) contains extracted files
+		const dlArchive = await panel.app.inject({
+			method: 'GET',
+			url: `/api/v1/files/download-archive?rootId=${encodeURIComponent(`service:${dfSvc.id}`)}&path=imported`,
+			headers: ownerHeaders,
+		});
+		expect(dlArchive.statusCode).toBe(200);
+		const downloadedEntries = parseTarArchive(zlib.gunzipSync(dlArchive.rawPayload), new Set());
+		expect(downloadedEntries.some((e) => e.path === 'config/ASF.json' && e.content?.toString('utf8') === '{"IPC":true}')).toBe(true);
 	});
 });

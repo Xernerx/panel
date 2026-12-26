@@ -22,6 +22,7 @@ export interface CreateContainerOptions {
 	restartPolicy?: 'no' | 'always' | 'unless-stopped' | 'on-failure';
 	networkName?: string;
 	networkAliases?: string[];
+	extraHosts?: string[];
 }
 
 export interface StreamHandle {
@@ -65,6 +66,8 @@ export interface DockerAdapter {
 	createContainerDir(containerId: string, dirPath: string): Promise<void>;
 	renameContainerPath(containerId: string, fromPath: string, toPath: string): Promise<void>;
 	deleteContainerPath(containerId: string, targetPath: string): Promise<void>;
+	putContainerArchive(containerId: string, targetDir: string, tarBuffer: Buffer): Promise<void>;
+	getContainerArchive(containerId: string, targetPath: string): Promise<Buffer>;
 }
 
 /**

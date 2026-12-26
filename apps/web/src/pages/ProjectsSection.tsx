@@ -2,16 +2,20 @@
 
 import React, { useEffect, useState } from 'react';
 import {
+	AlertTriangle,
 	ArrowLeft,
 	Box,
 	ChevronRight,
 	Copy,
 	Database,
+	ExternalLink,
+	FileCode2,
 	Folder,
 	FolderKanban,
 	FolderOpen,
 	GitBranch,
 	GitCommitHorizontal,
+	Globe,
 	KeyRound,
 	LayoutTemplate,
 	Loader2,
@@ -20,6 +24,7 @@ import {
 	Plus,
 	Rocket,
 	RotateCw,
+	Save,
 	Settings,
 	Square,
 	Terminal,
@@ -32,12 +37,17 @@ import {
 	type DeploymentRecord,
 	type PanelProject,
 	type PanelUser,
+	type ProjectPortMapping,
 	type ProjectService,
+	type ProjectVolumeMount,
 	type ServicePreset,
 } from '@xernerx/panel-shared';
 import { EnvEditor } from '../components/EnvEditor';
 import { FileBrowser } from '../components/FileBrowser';
 import { LiveLogViewer } from '../components/LiveLogViewer';
+import { PortMappingEditor } from '../components/PortMappingEditor';
+import { ServiceDomainsTab } from '../components/ServiceDomainsTab';
+import { VolumeMountEditor } from '../components/VolumeMountEditor';
 import { Button, Input, Modal, Toggle } from '../components/suite/primitives';
 import { apiFetch } from '../lib/api';
 import { postMessageToPulseParent } from '../lib/embed';
@@ -70,9 +80,24 @@ function StatusDot({ status, showLabel = false }: { status?: string; showLabel?:
 
 function serviceSubtitle(s: ProjectService): string {
 	if (s.kind === 'git') return 'app';
+	if (s.kind === 'dockerfile') return 'dockerfile';
+	if (s.kind === 'compose') return 'compose';
 	if (s.preset && s.preset !== 'custom') return s.preset;
 	return 'image';
 }
+
+const DEFAULT_INLINE_DOCKERFILE = `FROM node:22-alpine
+WORKDIR /app
+COPY . .
+EXPOSE 3000
+CMD ["node", "index.js"]
+`;
+
+const DEFAULT_INLINE_COMPOSE = `services:
+  app:
+    image: nginx:alpine
+    restart: unless-stopped
+`;
 
 interface ServiceTemplateDef {
 	preset: ServicePreset;
@@ -202,7 +227,8 @@ export function ProjectsSection({
 	// Create Service modal (scoped to a specific project)
 	const [createServiceProject, setCreateServiceProject] = useState<PanelProject | null>(null);
 	const [creatingService, setCreatingService] = useState(false);
-	const [serviceKindTab, setServiceKindTab] = useState<'git' | 'image' | 'template'>('git');
+	const [serviceKindTab, setServiceKindTab] = useState<'git' | 'image' | 'inline' | 'template'>('git');
+	const [inlineFormat, setInlineFormat] = useState<'dockerfile' | 'compose'>('dockerfile');
 	const [svcName, setSvcName] = useState('');
 	const [svcPreset, setSvcPreset] = useState<ServicePreset>('custom');
 	const [svcRepoUrl, setSvcRepoUrl] = useState('');
@@ -211,17 +237,37 @@ export function ProjectsSection({
 	const [svcBuildMode, setSvcBuildMode] = useState<'auto' | 'compose' | 'dockerfile'>('auto');
 	const [svcGitToken, setSvcGitToken] = useState('');
 	const [svcImage, setSvcImage] = useState('');
-	const [svcPorts, setSvcPorts] = useState('');
-	const [svcVolumes, setSvcVolumes] = useState('');
+	const [svcCommand, setSvcCommand] = useState('');
+	const [svcInlineDockerfile, setSvcInlineDockerfile] = useState(DEFAULT_INLINE_DOCKERFILE);
+	const [svcInlineCompose, setSvcInlineCompose] = useState(DEFAULT_INLINE_COMPOSE);
+	const [svcPorts, setSvcPorts] = useState<ProjectPortMapping[]>([]);
+	const [svcVolumes, setSvcVolumes] = useState<ProjectVolumeMount[]>([]);
+	const [svcRestartPolicy, setSvcRestartPolicy] = useState<'no' | 'always' | 'unless-stopped' | 'on-failure'>('unless-stopped');
 	const [svcInitialEnv, setSvcInitialEnv] = useState<Array<{ key: string; value: string; secret: boolean }>>([]);
 	const [svcDeployNow, setSvcDeployNow] = useState(true);
 
 	// Service Detail state
-	const [detailTab, setDetailTab] = useState<'deployments' | 'env' | 'files' | 'settings'>('deployments');
+	const [detailTab, setDetailTab] = useState<'deployments' | 'env' | 'domains' | 'files' | 'settings'>('deployments');
 	const [logSource, setLogSource] = useState<'deploy' | 'container'>('deploy');
 	const [deployments, setDeployments] = useState<DeploymentRecord[]>([]);
 	const [serviceContainers, setServiceContainers] = useState<ContainerSummary[]>([]);
 	const [activeDeployId, setActiveDeployId] = useState<string | null>(null);
+
+	// Editable Service Settings draft state
+	const [editSvcName, setEditSvcName] = useState('');
+	const [editSvcImage, setEditSvcImage] = useState('');
+	const [editSvcCommand, setEditSvcCommand] = useState('');
+	const [editSvcRepoUrl, setEditSvcRepoUrl] = useState('');
+	const [editSvcBranch, setEditSvcBranch] = useState('main');
+	const [editSvcRootDir, setEditSvcRootDir] = useState('.');
+	const [editSvcBuildMode, setEditSvcBuildMode] = useState<'auto' | 'compose' | 'dockerfile'>('auto');
+	const [editSvcGitToken, setEditSvcGitToken] = useState('');
+	const [editSvcInlineDockerfile, setEditSvcInlineDockerfile] = useState('');
+	const [editSvcInlineCompose, setEditSvcInlineCompose] = useState('');
+	const [editSvcPorts, setEditSvcPorts] = useState<ProjectPortMapping[]>([]);
+	const [editSvcVolumes, setEditSvcVolumes] = useState<ProjectVolumeMount[]>([]);
+	const [editSvcRestartPolicy, setEditSvcRestartPolicy] = useState<'no' | 'always' | 'unless-stopped' | 'on-failure'>('unless-stopped');
+	const [savingSvcSettings, setSavingSvcSettings] = useState(false);
 
 	const notifyParentShares = (sharedPulseUsernames?: string[]) => {
 		if (!sharedPulseUsernames) return;
@@ -278,6 +324,23 @@ export function ProjectsSection({
 	const selectedServiceProject = selectedService ? projects.find((p) => p.id === selectedService.projectId) || null : null;
 	const filesProject = filesProjectId ? projects.find((p) => p.id === filesProjectId) || null : null;
 
+	useEffect(() => {
+		if (!selectedService) return;
+		setEditSvcName(selectedService.name);
+		setEditSvcImage(selectedService.image || '');
+		setEditSvcCommand((selectedService.command || []).join(' '));
+		setEditSvcRepoUrl(selectedService.repoUrl || '');
+		setEditSvcBranch(selectedService.branch || 'main');
+		setEditSvcRootDir(selectedService.rootDir || '.');
+		setEditSvcBuildMode(selectedService.buildMode || 'auto');
+		setEditSvcGitToken('');
+		setEditSvcInlineDockerfile(selectedService.inlineDockerfile || '');
+		setEditSvcInlineCompose(selectedService.inlineCompose || '');
+		setEditSvcPorts(selectedService.ports || []);
+		setEditSvcVolumes(selectedService.volumes || []);
+		setEditSvcRestartPolicy(selectedService.restartPolicy || 'unless-stopped');
+	}, [selectedService?.id, selectedService?.updatedAt]);
+
 	const resetServiceForm = () => {
 		setSvcName('');
 		setSvcPreset('custom');
@@ -287,13 +350,18 @@ export function ProjectsSection({
 		setSvcBuildMode('auto');
 		setSvcGitToken('');
 		setSvcImage('');
-		setSvcPorts('');
-		setSvcVolumes('');
+		setSvcCommand('');
+		setInlineFormat('dockerfile');
+		setSvcInlineDockerfile(DEFAULT_INLINE_DOCKERFILE);
+		setSvcInlineCompose(DEFAULT_INLINE_COMPOSE);
+		setSvcPorts([]);
+		setSvcVolumes([]);
+		setSvcRestartPolicy('unless-stopped');
 		setSvcInitialEnv([]);
 		setSvcDeployNow(true);
 	};
 
-	const openAddService = (project: PanelProject, initialTab: 'git' | 'image' | 'template' = 'git') => {
+	const openAddService = (project: PanelProject, initialTab: 'git' | 'image' | 'inline' | 'template' = 'git') => {
 		resetServiceForm();
 		setServiceKindTab(initialTab);
 		setCreateServiceProject(project);
@@ -304,8 +372,8 @@ export function ProjectsSection({
 		setSvcPreset(tpl.preset);
 		setSvcName(tpl.defaultName);
 		setSvcImage(tpl.image);
-		setSvcPorts(tpl.defaultPort);
-		setSvcVolumes(createServiceProject ? `${createServiceProject.slug}-${tpl.defaultVolume}` : tpl.defaultVolume);
+		setSvcPorts(parsePortsInput(tpl.defaultPort));
+		setSvcVolumes(parseVolumesInput(createServiceProject ? `${createServiceProject.slug}-${tpl.defaultVolume}` : tpl.defaultVolume));
 		setSvcInitialEnv(tpl.defaultEnv);
 		setSvcDeployNow(true);
 	};
@@ -393,7 +461,10 @@ export function ProjectsSection({
 	const handleCreateService = async (e: React.FormEvent) => {
 		e.preventDefault();
 		if (!createServiceProject) return;
-		const kind = serviceKindTab === 'git' ? 'git' : 'image';
+		const kind = serviceKindTab === 'git' ? 'git' : serviceKindTab === 'inline' ? inlineFormat : 'image';
+		const validPorts = svcPorts.filter((p) => p.hostPort >= 1 && p.hostPort <= 65535 && p.containerPort >= 1 && p.containerPort <= 65535);
+		const validVolumes = svcVolumes.filter((v) => v.source.trim() && v.target.trim());
+		const parsedCommand = svcCommand.trim() ? svcCommand.trim().split(/\s+/) : [];
 		setCreatingService(true);
 		try {
 			const res = await apiFetch<{ service: ProjectService; deployment?: DeploymentRecord }>(`/api/v1/projects/${createServiceProject.id}/services`, {
@@ -408,8 +479,12 @@ export function ProjectsSection({
 					buildMode: kind === 'git' ? svcBuildMode : 'auto',
 					gitToken: kind === 'git' && svcGitToken.trim() ? svcGitToken.trim() : undefined,
 					image: kind === 'image' ? svcImage.trim() : undefined,
-					ports: parsePortsInput(svcPorts),
-					volumes: parseVolumesInput(svcVolumes),
+					command: kind === 'image' || kind === 'dockerfile' ? parsedCommand : [],
+					inlineDockerfile: kind === 'dockerfile' ? svcInlineDockerfile : undefined,
+					inlineCompose: kind === 'compose' ? svcInlineCompose : undefined,
+					ports: validPorts,
+					volumes: validVolumes,
+					restartPolicy: svcRestartPolicy,
 					initialEnv: svcInitialEnv,
 					deployNow: svcDeployNow,
 				}),
@@ -424,6 +499,53 @@ export function ProjectsSection({
 			notify('err', err instanceof Error ? err.message : 'Failed to create service');
 		} finally {
 			setCreatingService(false);
+		}
+	};
+
+	const handleSaveServiceSettings = async (redeployAfter: boolean) => {
+		if (!selectedService) return;
+		const validPorts = editSvcPorts.filter((p) => p.hostPort >= 1 && p.hostPort <= 65535 && p.containerPort >= 1 && p.containerPort <= 65535);
+		const validVolumes = editSvcVolumes.filter((v) => v.source.trim() && v.target.trim());
+		const parsedCommand = editSvcCommand.trim() ? editSvcCommand.trim().split(/\s+/) : [];
+		setSavingSvcSettings(true);
+		try {
+			const payload: Record<string, unknown> = {
+				name: editSvcName.trim() || selectedService.name,
+				ports: validPorts,
+				volumes: validVolumes,
+				restartPolicy: editSvcRestartPolicy,
+			};
+			if (selectedService.kind === 'image') {
+				payload.image = editSvcImage.trim();
+				payload.command = parsedCommand;
+			} else if (selectedService.kind === 'git') {
+				payload.repoUrl = editSvcRepoUrl.trim();
+				payload.branch = editSvcBranch.trim() || 'main';
+				payload.rootDir = editSvcRootDir.trim() || '.';
+				payload.buildMode = editSvcBuildMode;
+				if (editSvcGitToken.trim()) payload.gitToken = editSvcGitToken.trim();
+			} else if (selectedService.kind === 'dockerfile') {
+				payload.inlineDockerfile = editSvcInlineDockerfile;
+				payload.command = parsedCommand;
+			} else if (selectedService.kind === 'compose') {
+				payload.inlineCompose = editSvcInlineCompose;
+			}
+
+			const res = await apiFetch<{ service: ProjectService }>(`/api/v1/services/${selectedService.id}`, {
+				method: 'PATCH',
+				body: JSON.stringify(payload),
+			});
+			setServices((prev) => prev.map((s) => (s.id === selectedService.id ? res.service : s)));
+			setEditSvcGitToken('');
+			if (redeployAfter) {
+				await handleDeployService(selectedService.id);
+			} else {
+				notify('ok', 'Service settings saved — redeploy to apply changes');
+			}
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Failed to save service settings');
+		} finally {
+			setSavingSvcSettings(false);
 		}
 	};
 
@@ -537,10 +659,48 @@ export function ProjectsSection({
 											</span>
 										)}
 									</>
+								) : selectedService.kind === 'dockerfile' ? (
+									<span className="inline-flex items-center gap-1">
+										<FileCode2 className="h-3 w-3" /> Inline Dockerfile
+									</span>
+								) : selectedService.kind === 'compose' ? (
+									<span className="inline-flex items-center gap-1">
+										<FileCode2 className="h-3 w-3" /> Inline Compose
+									</span>
 								) : (
 									<span>{selectedService.image}</span>
 								)}
 							</div>
+							{((selectedService.domains && selectedService.domains.some((d) => d.enabled)) || selectedService.ports.length > 0) && (
+								<div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+									{(selectedService.domains || [])
+										.filter((d) => d.enabled)
+										.map((d) => (
+											<a
+												key={d.id}
+												href={`https://${d.hostname}${d.pathPrefix || ''}`}
+												target="_blank"
+												rel="noreferrer"
+												className="inline-flex items-center gap-1 rounded-full border border-(--accent)/30 bg-(--accent)/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-(--accent) transition hover:bg-(--accent)/20"
+											>
+												<Globe className="h-3 w-3" /> {d.hostname}
+												<ExternalLink className="h-2.5 w-2.5 opacity-70" />
+											</a>
+										))}
+									{selectedService.ports.map((p) => (
+										<a
+											key={`${p.hostPort}:${p.containerPort}/${p.protocol}`}
+											href={`http://${window.location.hostname}:${p.hostPort}`}
+											target="_blank"
+											rel="noreferrer"
+											className="inline-flex items-center gap-1 rounded-full border border-(--border)/15 bg-(--foreground)/50 px-2.5 py-0.5 font-mono text-[11px] text-(--text-muted) transition hover:border-(--accent)/40 hover:text-(--text)"
+										>
+											:{p.hostPort}→{p.containerPort}
+											<ExternalLink className="h-2.5 w-2.5 opacity-60" />
+										</a>
+									))}
+								</div>
+							)}
 						</div>
 					</div>
 					<div className="flex flex-wrap items-center gap-2">
@@ -572,8 +732,13 @@ export function ProjectsSection({
 						[
 							{ id: 'deployments', label: 'Deployments & Logs', icon: Terminal },
 							{ id: 'env', label: `Environment (${selectedService.envCount})`, icon: KeyRound },
+							{
+								id: 'domains',
+								label: selectedService.domains?.length ? `Domains (${selectedService.domains.length})` : 'Domains',
+								icon: Globe,
+							},
 							{ id: 'files', label: 'Files', icon: FolderOpen },
-							{ id: 'settings', label: 'Settings', icon: Settings },
+							{ id: 'settings', label: selectedService.configDirtySince ? 'Settings •' : 'Settings', icon: Settings },
 						] as const
 					).map((tab) => {
 						const Icon = tab.icon;
@@ -680,10 +845,20 @@ export function ProjectsSection({
 					/>
 				)}
 
+				{detailTab === 'domains' && (
+					<ServiceDomainsTab
+						service={selectedService}
+						canOpenServerSettings={canOpenServerSettings}
+						onOpenServerSettings={onOpenServerSettings}
+						onChanged={() => void loadServiceDetail(selectedService.id)}
+						notify={notify}
+					/>
+				)}
+
 				{detailTab === 'files' && (
 					<FileBrowser
 						rootOptions={
-							selectedService.kind === 'git'
+							selectedService.kind === 'git' || selectedService.kind === 'dockerfile' || selectedService.kind === 'compose'
 								? [
 										{ id: `service:${selectedService.id}`, label: 'Workspace' },
 										{ id: `container:${selectedService.id}`, label: 'Container' },
@@ -695,8 +870,157 @@ export function ProjectsSection({
 				)}
 
 				{detailTab === 'settings' && (
-					<div className="max-w-2xl divide-y divide-(--border)/12">
-						<div className="pb-5 space-y-3">
+					<div className="max-w-3xl divide-y divide-(--border)/12">
+						{selectedService.configDirtySince && (
+							<div className="pb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--accent-orange)]/35 bg-[var(--accent-orange)]/10 px-4 py-3 mb-5">
+								<div className="flex items-center gap-2 text-xs text-[var(--accent-orange)]">
+									<AlertTriangle className="h-4 w-4 shrink-0" />
+									<span>Configuration changed since last deploy — redeploy to recreate the container with the updated settings.</span>
+								</div>
+								<Button size="sm" onClick={() => void handleDeployService(selectedService.id)}>
+									<Rocket className="h-3.5 w-3.5" /> Redeploy Now
+								</Button>
+							</div>
+						)}
+
+						{/* Editable Service Configuration */}
+						<form
+							onSubmit={(e) => {
+								e.preventDefault();
+								void handleSaveServiceSettings(false);
+							}}
+							className="pb-6 space-y-5"
+						>
+							<div className="space-y-3">
+								<h3 className="text-sm font-bold text-(--text)">Service Configuration</h3>
+								<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+									<div className="space-y-1">
+										<label className="text-[11px] font-semibold text-(--text-muted)">Service Name</label>
+										<Input required value={editSvcName} onChange={(e) => setEditSvcName(e.target.value)} />
+									</div>
+									<div className="space-y-1">
+										<label className="text-[11px] font-semibold text-(--text-muted)">Restart Policy</label>
+										<select
+											value={editSvcRestartPolicy}
+											onChange={(e) => setEditSvcRestartPolicy(e.target.value as 'no' | 'always' | 'unless-stopped' | 'on-failure')}
+											className="h-10 w-full rounded-2xl border border-(--border)/15 bg-(--background)/80 px-4 text-sm text-(--text) outline-none focus:border-(--accent)"
+										>
+											<option value="unless-stopped">unless-stopped (recommended)</option>
+											<option value="always">always</option>
+											<option value="on-failure">on-failure</option>
+											<option value="no">no</option>
+										</select>
+									</div>
+
+									{selectedService.kind === 'image' && (
+										<>
+											<div className="space-y-1">
+												<label className="text-[11px] font-semibold text-(--text-muted)">Docker Image</label>
+												<Input required value={editSvcImage} onChange={(e) => setEditSvcImage(e.target.value)} className="font-mono" />
+											</div>
+											<div className="space-y-1">
+												<label className="text-[11px] font-semibold text-(--text-muted)">Custom Command (optional)</label>
+												<Input
+													value={editSvcCommand}
+													onChange={(e) => setEditSvcCommand(e.target.value)}
+													placeholder="e.g. --port 8080"
+													className="font-mono"
+												/>
+											</div>
+										</>
+									)}
+
+									{selectedService.kind === 'git' && (
+										<>
+											<div className="space-y-1 sm:col-span-2">
+												<label className="text-[11px] font-semibold text-(--text-muted)">Git Repository URL</label>
+												<Input required value={editSvcRepoUrl} onChange={(e) => setEditSvcRepoUrl(e.target.value)} className="font-mono" />
+											</div>
+											<div className="space-y-1">
+												<label className="text-[11px] font-semibold text-(--text-muted)">Branch</label>
+												<Input value={editSvcBranch} onChange={(e) => setEditSvcBranch(e.target.value)} className="font-mono" />
+											</div>
+											<div className="space-y-1">
+												<label className="text-[11px] font-semibold text-(--text-muted)">Root Directory</label>
+												<Input value={editSvcRootDir} onChange={(e) => setEditSvcRootDir(e.target.value)} className="font-mono" />
+											</div>
+											<div className="space-y-1">
+												<label className="text-[11px] font-semibold text-(--text-muted)">Build Mode</label>
+												<select
+													value={editSvcBuildMode}
+													onChange={(e) => setEditSvcBuildMode(e.target.value as 'auto' | 'compose' | 'dockerfile')}
+													className="h-10 w-full rounded-2xl border border-(--border)/15 bg-(--background)/80 px-4 text-sm text-(--text) outline-none focus:border-(--accent)"
+												>
+													<option value="auto">Auto-detect (Compose or Dockerfile)</option>
+													<option value="compose">Docker Compose</option>
+													<option value="dockerfile">Single Dockerfile</option>
+												</select>
+											</div>
+											<div className="space-y-1">
+												<label className="text-[11px] font-semibold text-(--text-muted)">Update Git Token (leave blank to keep)</label>
+												<Input
+													type="password"
+													value={editSvcGitToken}
+													onChange={(e) => setEditSvcGitToken(e.target.value)}
+													placeholder={selectedService.hasGitToken ? '•••••••• (stored)' : 'Optional private token'}
+													className="font-mono"
+												/>
+											</div>
+										</>
+									)}
+
+									{selectedService.kind === 'dockerfile' && (
+										<>
+											<div className="space-y-1 sm:col-span-2">
+												<label className="text-[11px] font-semibold text-(--text-muted)">Inline Dockerfile</label>
+												<textarea
+													value={editSvcInlineDockerfile}
+													onChange={(e) => setEditSvcInlineDockerfile(e.target.value)}
+													spellCheck={false}
+													rows={10}
+													className="w-full rounded-2xl border border-(--border)/15 bg-(--background)/65 p-3 font-mono text-xs text-(--text) outline-none focus:border-(--accent)/60"
+												/>
+											</div>
+											<div className="space-y-1 sm:col-span-2">
+												<label className="text-[11px] font-semibold text-(--text-muted)">Custom Command Override (optional)</label>
+												<Input value={editSvcCommand} onChange={(e) => setEditSvcCommand(e.target.value)} className="font-mono" />
+											</div>
+										</>
+									)}
+
+									{selectedService.kind === 'compose' && (
+										<div className="space-y-1 sm:col-span-2">
+											<label className="text-[11px] font-semibold text-(--text-muted)">Inline compose.yml</label>
+											<textarea
+												value={editSvcInlineCompose}
+												onChange={(e) => setEditSvcInlineCompose(e.target.value)}
+												spellCheck={false}
+												rows={12}
+												className="w-full rounded-2xl border border-(--border)/15 bg-(--background)/65 p-3 font-mono text-xs text-(--text) outline-none focus:border-(--accent)/60"
+											/>
+										</div>
+									)}
+								</div>
+							</div>
+
+							{selectedService.kind !== 'compose' && (
+								<>
+									<PortMappingEditor value={editSvcPorts} onChange={setEditSvcPorts} />
+									<VolumeMountEditor value={editSvcVolumes} onChange={setEditSvcVolumes} />
+								</>
+							)}
+
+							<div className="flex flex-wrap items-center gap-2 pt-1">
+								<Button type="submit" size="sm" variant="secondary" loading={savingSvcSettings}>
+									<Save className="h-3.5 w-3.5" /> Save Changes
+								</Button>
+								<Button type="button" size="sm" loading={savingSvcSettings} onClick={() => void handleSaveServiceSettings(true)}>
+									<Rocket className="h-3.5 w-3.5" /> Save &amp; Redeploy
+								</Button>
+							</div>
+						</form>
+
+						<div className="py-5 space-y-3">
 							<h3 className="text-sm font-bold text-(--text)">Shared Project Networking</h3>
 							<p className="text-xs text-(--text-muted)">
 								Services inside <strong>{selectedServiceProject.name}</strong> share Docker network{' '}
@@ -864,20 +1188,26 @@ export function ProjectsSection({
 									</button>
 								) : (
 									<div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
-										{projectServices.map((svc) => (
-											<button
-												key={svc.id}
-												type="button"
-												onClick={() => setSelectedServiceId(svc.id)}
-												className="group flex cursor-pointer items-center justify-between gap-3 rounded-2xl border border-(--border)/10 bg-(--foreground)/55 px-4 py-3.5 text-left transition hover:border-(--accent)/45 hover:bg-(--foreground)/80"
-											>
-												<div className="min-w-0">
-													<div className="truncate text-sm font-bold text-(--text)">{svc.name}</div>
-													<div className="mt-0.5 text-xs text-(--text-muted)">{serviceSubtitle(svc)}</div>
-												</div>
-												<StatusDot status={svc.lastDeploymentStatus} />
-											</button>
-										))}
+										{projectServices.map((svc) => {
+											const primaryDomain = (svc.domains || []).find((d) => d.enabled);
+											return (
+												<button
+													key={svc.id}
+													type="button"
+													onClick={() => setSelectedServiceId(svc.id)}
+													className="group flex cursor-pointer items-center justify-between gap-3 rounded-2xl border border-(--border)/10 bg-(--foreground)/55 px-4 py-3.5 text-left transition hover:border-(--accent)/45 hover:bg-(--foreground)/80"
+												>
+													<div className="min-w-0">
+														<div className="truncate text-sm font-bold text-(--text)">{svc.name}</div>
+														<div className="mt-0.5 flex items-center gap-1.5 text-xs text-(--text-muted) truncate">
+															<span>{serviceSubtitle(svc)}</span>
+															{primaryDomain && <span className="truncate font-mono text-[11px] text-(--accent)">· {primaryDomain.hostname}</span>}
+														</div>
+													</div>
+													<StatusDot status={svc.lastDeploymentStatus} />
+												</button>
+											);
+										})}
 									</div>
 								)}
 							</section>
@@ -1050,11 +1380,12 @@ export function ProjectsSection({
 			>
 				{createServiceProject && (
 					<div className="space-y-4">
-						<div className="flex gap-4 border-b border-(--border)/12">
+						<div className="flex flex-wrap gap-4 border-b border-(--border)/12">
 							{(
 								[
 									{ id: 'git', label: 'Git Repository', icon: GitBranch },
 									{ id: 'image', label: 'Docker Image', icon: Box },
+									{ id: 'inline', label: 'Dockerfile / Compose', icon: FileCode2 },
 									{ id: 'template', label: 'Templates', icon: Database },
 								] as const
 							).map((t) => {
@@ -1100,15 +1431,32 @@ export function ProjectsSection({
 								))}
 							</div>
 						) : (
-							<form onSubmit={handleCreateService} className="space-y-4">
+							<form onSubmit={handleCreateService} className="space-y-4 max-h-[70vh] overflow-y-auto pr-1">
 								<div className="grid grid-cols-1 md:grid-cols-2 gap-3">
 									<Input
 										required
 										autoFocus
 										value={svcName}
 										onChange={(e) => setSvcName(e.target.value)}
-										placeholder={serviceKindTab === 'git' ? 'Service name (e.g. bot, stats)' : 'Service name (e.g. postgres, redis)'}
+										placeholder={
+											serviceKindTab === 'git'
+												? 'Service name (e.g. bot, stats)'
+												: serviceKindTab === 'inline'
+													? 'Service name (e.g. custom-app)'
+													: 'Service name (e.g. postgres, redis, asf)'
+										}
 									/>
+
+									<select
+										value={svcRestartPolicy}
+										onChange={(e) => setSvcRestartPolicy(e.target.value as 'no' | 'always' | 'unless-stopped' | 'on-failure')}
+										className="h-10 w-full rounded-2xl border border-(--border)/15 bg-(--background)/80 px-4 text-sm text-(--text) focus:border-(--accent) focus:outline-none"
+									>
+										<option value="unless-stopped">Restart: unless-stopped</option>
+										<option value="always">Restart: always</option>
+										<option value="on-failure">Restart: on-failure</option>
+										<option value="no">Restart: no</option>
+									</select>
 
 									{serviceKindTab === 'git' ? (
 										<>
@@ -1117,7 +1465,7 @@ export function ProjectsSection({
 												value={svcRepoUrl}
 												onChange={(e) => setSvcRepoUrl(e.target.value)}
 												placeholder="https://github.com/org/repo.git"
-												className="font-mono"
+												className="md:col-span-2 font-mono"
 											/>
 											<Input value={svcBranch} onChange={(e) => setSvcBranch(e.target.value)} placeholder="Branch (main)" className="font-mono" />
 											<Input value={svcRootDir} onChange={(e) => setSvcRootDir(e.target.value)} placeholder="Root directory (.)" className="font-mono" />
@@ -1131,43 +1479,80 @@ export function ProjectsSection({
 												<option value="dockerfile">Single Dockerfile</option>
 											</select>
 											<Input
-												value={svcPorts}
-												onChange={(e) => setSvcPorts(e.target.value)}
-												placeholder="Ports (optional, e.g. 8080:3000)"
-												className="font-mono"
-											/>
-											<Input
 												value={svcGitToken}
 												onChange={(e) => setSvcGitToken(e.target.value)}
 												type="password"
 												placeholder="Optional Git Token (for private repos)"
-												className="md:col-span-2 font-mono"
+												className="font-mono"
 											/>
 										</>
+									) : serviceKindTab === 'inline' ? (
+										<div className="md:col-span-2 space-y-2.5">
+											<div className="flex items-center gap-2">
+												<button
+													type="button"
+													onClick={() => setInlineFormat('dockerfile')}
+													className={`cursor-pointer rounded-xl px-3 py-1 text-xs font-semibold transition ${
+														inlineFormat === 'dockerfile' ? 'bg-(--accent)/20 text-(--accent)' : 'text-(--text-muted) hover:text-(--text)'
+													}`}
+												>
+													Dockerfile
+												</button>
+												<button
+													type="button"
+													onClick={() => setInlineFormat('compose')}
+													className={`cursor-pointer rounded-xl px-3 py-1 text-xs font-semibold transition ${
+														inlineFormat === 'compose' ? 'bg-(--accent)/20 text-(--accent)' : 'text-(--text-muted) hover:text-(--text)'
+													}`}
+												>
+													docker-compose.yml
+												</button>
+											</div>
+											{inlineFormat === 'dockerfile' ? (
+												<textarea
+													required
+													value={svcInlineDockerfile}
+													onChange={(e) => setSvcInlineDockerfile(e.target.value)}
+													spellCheck={false}
+													rows={8}
+													className="w-full rounded-2xl border border-(--border)/15 bg-(--background)/65 p-3 font-mono text-xs text-(--text) outline-none focus:border-(--accent)/60"
+												/>
+											) : (
+												<textarea
+													required
+													value={svcInlineCompose}
+													onChange={(e) => setSvcInlineCompose(e.target.value)}
+													spellCheck={false}
+													rows={8}
+													className="w-full rounded-2xl border border-(--border)/15 bg-(--background)/65 p-3 font-mono text-xs text-(--text) outline-none focus:border-(--accent)/60"
+												/>
+											)}
+										</div>
 									) : (
 										<>
 											<Input
 												required
 												value={svcImage}
 												onChange={(e) => setSvcImage(e.target.value)}
-												placeholder="Docker image (e.g. postgres:16-alpine)"
+												placeholder="Docker image (e.g. justarchi/archisteamfarm:latest)"
 												className="font-mono"
 											/>
 											<Input
-												value={svcPorts}
-												onChange={(e) => setSvcPorts(e.target.value)}
-												placeholder="Ports (optional, e.g. 5432:5432)"
-												className="font-mono"
-											/>
-											<Input
-												value={svcVolumes}
-												onChange={(e) => setSvcVolumes(e.target.value)}
-												placeholder="Volumes (optional, e.g. pgdata:/var/lib/postgresql/data)"
+												value={svcCommand}
+												onChange={(e) => setSvcCommand(e.target.value)}
+												placeholder="Optional command override"
 												className="font-mono"
 											/>
 										</>
 									)}
 								</div>
+
+								{!(serviceKindTab === 'inline' && inlineFormat === 'compose') && (
+									<div className="space-y-4 border-t border-(--border)/12 pt-3">
+										<PortMappingEditor value={svcPorts} onChange={setSvcPorts} />
+										<VolumeMountEditor value={svcVolumes} onChange={setSvcVolumes} />
+									</div>
+								)}
 
 								{svcInitialEnv.length > 0 && (
 									<div className="space-y-2 border-t border-(--border)/12 pt-3">

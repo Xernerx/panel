@@ -171,6 +171,42 @@ export async function registerFileRoutes(app: FastifyInstance, auth: PanelAuthSe
 		}
 	});
 
+	app.post('/api/v1/files/upload-archive', async (req, reply) => {
+		const user = await auth.requirePermission(req, reply, 'manageFiles');
+		if (!user) return;
+		const query = req.query as { rootId?: string; dir?: string } | undefined;
+		if (!query?.rootId) return reply.code(400).send({ error: 'rootId is required' });
+		if (!canUserAccessRoot(user, query.rootId, gitEngine)) return reply.code(403).send({ error: 'No access to this project' });
+		try {
+			const part = await req.file();
+			if (!part) return reply.code(400).send({ error: 'No archive file uploaded' });
+			const buf = await part.toBuffer();
+			const dir = (query.dir || '').replace(/^\/+|\/+$/g, '');
+			const result = await files.extractArchive(query.rootId, dir, part.filename || 'archive.tar.gz', buf);
+			return reply.code(201).send({ ok: true, dir, ...result });
+		} catch (err) {
+			const e = handleFileError(err);
+			return reply.code(e.code).send({ error: e.error });
+		}
+	});
+
+	app.get('/api/v1/files/download-archive', async (req, reply) => {
+		const user = await auth.requireAuth(req, reply);
+		if (!user) return;
+		const query = req.query as { rootId?: string; path?: string } | undefined;
+		if (!query?.rootId) return reply.code(400).send({ error: 'rootId is required' });
+		if (!canUserAccessRoot(user, query.rootId, gitEngine)) return reply.code(403).send({ error: 'No access to this project' });
+		try {
+			const { filename, buffer } = await files.createArchive(query.rootId, query.path || '');
+			reply.header('Content-Disposition', `attachment; filename="${filename.replace(/"/g, '')}"`);
+			reply.type('application/gzip');
+			return reply.send(buffer);
+		} catch (err) {
+			const e = handleFileError(err);
+			return reply.code(e.code).send({ error: e.error });
+		}
+	});
+
 	app.delete('/api/v1/files', async (req, reply) => {
 		const user = await auth.requirePermission(req, reply, 'manageFiles');
 		if (!user) return;

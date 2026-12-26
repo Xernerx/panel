@@ -10,6 +10,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { PanelAuthService } from './auth/service.js';
 import { PulseHeadlessSupervisor } from './bridge/headless-supervisor.js';
 import { PulseBridge } from './bridge/pulse-bridge.js';
+import { CloudflareTunnelService, type FetchLike } from './cloudflare/service.js';
 import { loadDaemonConfig, type PanelDaemonConfig } from './config.js';
 import type { DockerAdapter } from './docker/adapter.js';
 import { DockerodeAdapter } from './docker/dockerode-adapter.js';
@@ -19,6 +20,7 @@ import { GitDeployEngine } from './git/engine.js';
 import { HostMetricsSampler } from './metrics/sampler.js';
 import { PanelUpdaterService } from './updater/service.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerCloudflareRoutes } from './routes/cloudflare.js';
 import { registerContainerRoutes } from './routes/containers.js';
 import { registerEnvRoutes } from './routes/env.js';
 import { registerFileRoutes } from './routes/files.js';
@@ -39,6 +41,7 @@ export interface PanelServerInstance {
 	envService: EnvVaultService;
 	gitEngine: GitDeployEngine;
 	fileService: FileBrowserService;
+	cloudflare: CloudflareTunnelService;
 	pulseBridge: PulseBridge;
 	headlessSupervisor: PulseHeadlessSupervisor;
 	start: () => Promise<string>;
@@ -55,13 +58,30 @@ function resolveWebDistDir(explicit?: string): string | null {
 	return null;
 }
 
-export async function createPanelServer(options?: { config?: Partial<PanelDaemonConfig>; dockerAdapter?: DockerAdapter; dryRunDocker?: boolean }): Promise<PanelServerInstance> {
+export async function createPanelServer(options?: {
+	config?: Partial<PanelDaemonConfig>;
+	dockerAdapter?: DockerAdapter;
+	dryRunDocker?: boolean;
+	cloudflareFetch?: FetchLike;
+}): Promise<PanelServerInstance> {
 	const config = loadDaemonConfig(options?.config);
 	const vault = new PanelVault(config.dataDir, config.encryptionKeyHex);
 	const auth = new PanelAuthService(vault, config.adminPasswordSeed);
 	const docker = options?.dockerAdapter ?? new DockerodeAdapter({ dockerHost: config.dockerHost, socketPath: config.dockerSocketPath });
 	const envService = new EnvVaultService(vault);
 	const gitEngine = new GitDeployEngine(vault, envService, docker, { dryRunDocker: options?.dryRunDocker });
+	const cloudflare = new CloudflareTunnelService({
+		vault,
+		docker,
+		gitEngine,
+		panelPort: config.port,
+		fetchImpl: options?.cloudflareFetch,
+	});
+	gitEngine.setCloudflareHooks({
+		listDomains: (serviceId) => cloudflare.listDomains(serviceId),
+		onServiceDeployed: (serviceId, containerIds, log) => cloudflare.attachServiceToTunnel(serviceId, containerIds, log),
+		onServiceDeleted: (serviceId) => cloudflare.handleServiceDeleted(serviceId),
+	});
 	auth.setPulseProjectAccessChecker((username) => gitEngine.hasPulseUsernameAccess(username));
 	const fileService = new FileBrowserService(gitEngine, docker, config.mountRoots);
 	const metrics = new HostMetricsSampler(60);
@@ -78,7 +98,7 @@ export async function createPanelServer(options?: { config?: Partial<PanelDaemon
 	const app = Fastify({ logger: config.logger, bodyLimit: 10 * 1024 * 1024 });
 	await app.register(cors, { origin: true, credentials: true });
 	await app.register(cookie);
-	await app.register(multipart, { limits: { fileSize: 50 * 1024 * 1024 } });
+	await app.register(multipart, { limits: { fileSize: 250 * 1024 * 1024 } });
 	await app.register(websocket);
 
 	await registerAuthRoutes(app, auth);
@@ -92,6 +112,7 @@ export async function createPanelServer(options?: { config?: Partial<PanelDaemon
 	await registerProjectRoutes(app, auth, gitEngine, {
 		onSharesChanged: (usernames) => void pulseBridge.syncSharedUsers(usernames),
 	});
+	await registerCloudflareRoutes(app, auth, cloudflare, gitEngine);
 	await registerEnvRoutes(app, auth, envService, gitEngine);
 	await registerFileRoutes(app, auth, fileService, gitEngine);
 	await registerPulseRoutes(app, { config, auth, pulseBridge, headlessSupervisor });
@@ -129,6 +150,7 @@ export async function createPanelServer(options?: { config?: Partial<PanelDaemon
 		envService,
 		gitEngine,
 		fileService,
+		cloudflare,
 		pulseBridge,
 		headlessSupervisor,
 		async start(): Promise<string> {

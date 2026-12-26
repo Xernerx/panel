@@ -296,4 +296,9 @@ export class MockDockerAdapter implements DockerAdapter {
 	public async createContainerDir(): Promise<void> {}
 	public async renameContainerPath(): Promise<void> {}
 	public async deleteContainerPath(): Promise<void> {}
+	public async putContainerArchive(): Promise<void> {}
+	public async getContainerArchive(): Promise<Buffer> {
+		// Minimal valid empty ustar tar (1024 zero bytes)
+		return Buffer.alloc(1024, 0);
+	}
 }

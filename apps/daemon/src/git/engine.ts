@@ -13,6 +13,8 @@ import {
 	type DeploymentTrigger,
 	type PanelProject,
 	type ProjectService,
+	type ServiceDomain,
+	type ServiceKind,
 	type UpdatePanelProjectInput,
 	type UpdateProjectServiceInput,
 } from '@xernerx/panel-shared';
@@ -34,8 +36,14 @@ interface StoredProject {
 	updatedAt: string;
 }
 
-interface StoredService extends Omit<ProjectService, 'hasGitToken' | 'envCount' | 'networkName'> {
+interface StoredService extends Omit<ProjectService, 'hasGitToken' | 'envCount' | 'networkName' | 'domains'> {
 	encryptedGitToken?: EncryptedBlob;
+}
+
+export interface ServiceCloudflareHooks {
+	listDomains: (serviceId: string) => ServiceDomain[];
+	onServiceDeployed: (serviceId: string, containerIds: string[], log: (line: string) => void) => Promise<void>;
+	onServiceDeleted: (serviceId: string) => Promise<void>;
 }
 
 export interface DeployLogEvent {
@@ -56,6 +64,7 @@ export class GitDeployEngine {
 	private readonly logBus = new EventEmitter();
 	private readonly activeDeployments = new Set<string>();
 	private readonly dryRunDocker: boolean;
+	private cloudflareHooks?: ServiceCloudflareHooks;
 
 	constructor(vault: PanelVault, envService: EnvVaultService, docker: DockerAdapter, options?: { dryRunDocker?: boolean }) {
 		this.vault = vault;
@@ -65,8 +74,23 @@ export class GitDeployEngine {
 		this.logBus.setMaxListeners(100);
 	}
 
+	public setCloudflareHooks(hooks: ServiceCloudflareHooks): void {
+		this.cloudflareHooks = hooks;
+	}
+
 	public getServiceDir(projectId: string, serviceId: string): string {
 		return path.join(this.vault.dataDir, 'projects', projectId, 'services', serviceId, 'repo');
+	}
+
+	public getServiceInlineDir(projectId: string, serviceId: string): string {
+		return path.join(this.vault.dataDir, 'projects', projectId, 'services', serviceId, 'inline');
+	}
+
+	public getServiceWorkspaceDir(projectId: string, serviceId: string, kind: ServiceKind): string {
+		if (kind === 'dockerfile' || kind === 'compose') {
+			return this.getServiceInlineDir(projectId, serviceId);
+		}
+		return this.getServiceDir(projectId, serviceId);
 	}
 
 	private getServiceMetaDir(projectId: string, serviceId: string): string {
@@ -211,7 +235,9 @@ export class GitDeployEngine {
 			...rest,
 			networkName: resolvedProject?.networkName ?? projectNetworkName('default'),
 			hasGitToken: Boolean(encryptedGitToken),
+			configDirtySince: raw.configDirtySince ?? null,
 			envCount: this.envService.countForProject(raw.id),
+			domains: this.cloudflareHooks ? this.cloudflareHooks.listDomains(raw.id) : [],
 		};
 	}
 
@@ -377,19 +403,28 @@ export class GitDeployEngine {
 			autoDeployWebhook: input.autoDeployWebhook ?? true,
 			image: input.kind === 'image' ? input.image : undefined,
 			command: input.command || [],
+			inlineDockerfile: input.kind === 'dockerfile' ? input.inlineDockerfile : undefined,
+			inlineCompose: input.kind === 'compose' ? input.inlineCompose : undefined,
 			ports: input.ports || [],
 			volumes: input.volumes || [],
 			restartPolicy: input.restartPolicy || 'unless-stopped',
 			containerName: `xernerx-${project.slug}-${slug}`,
 			networkAlias: slug,
 			envDirtySince: null,
+			configDirtySince: null,
 			createdAt: now,
 			updatedAt: now,
 		};
 
 		list.unshift(service);
 		this.writeServicesRaw(list);
-		fs.mkdirSync(this.getServiceDir(project.id, service.id), { recursive: true });
+		fs.mkdirSync(this.getServiceWorkspaceDir(project.id, service.id, service.kind), { recursive: true });
+		if (service.kind === 'dockerfile' && service.inlineDockerfile) {
+			fs.writeFileSync(path.join(this.getServiceInlineDir(project.id, service.id), 'Dockerfile'), service.inlineDockerfile, 'utf8');
+		}
+		if (service.kind === 'compose' && service.inlineCompose) {
+			fs.writeFileSync(path.join(this.getServiceInlineDir(project.id, service.id), 'compose.yml'), service.inlineCompose, 'utf8');
+		}
 
 		if (input.initialEnv && input.initialEnv.length > 0) {
 			this.envService.upsertMany(
@@ -412,6 +447,23 @@ export class GitDeployEngine {
 		if (idx < 0) return null;
 
 		const current = list[idx]!;
+		const now = new Date().toISOString();
+		const runtimeConfigChanged =
+			input.repoUrl !== undefined ||
+			input.branch !== undefined ||
+			input.rootDir !== undefined ||
+			input.buildMode !== undefined ||
+			input.composeFile !== undefined ||
+			input.dockerfilePath !== undefined ||
+			input.image !== undefined ||
+			input.command !== undefined ||
+			input.inlineDockerfile !== undefined ||
+			input.inlineCompose !== undefined ||
+			input.ports !== undefined ||
+			input.volumes !== undefined ||
+			input.restartPolicy !== undefined ||
+			input.gitToken !== undefined;
+
 		const next: StoredService = {
 			...current,
 			name: input.name ?? current.name,
@@ -423,13 +475,27 @@ export class GitDeployEngine {
 			dockerfilePath: input.dockerfilePath === null ? undefined : (input.dockerfilePath ?? current.dockerfilePath),
 			image: input.image ?? current.image,
 			command: input.command ?? current.command,
+			inlineDockerfile: input.inlineDockerfile ?? current.inlineDockerfile,
+			inlineCompose: input.inlineCompose ?? current.inlineCompose,
 			ports: input.ports ?? current.ports,
 			volumes: input.volumes ?? current.volumes,
 			restartPolicy: input.restartPolicy ?? current.restartPolicy,
 			autoDeployWebhook: input.autoDeployWebhook ?? current.autoDeployWebhook,
 			encryptedGitToken: input.gitToken === null ? undefined : input.gitToken ? this.vault.encrypt(input.gitToken) : current.encryptedGitToken,
-			updatedAt: new Date().toISOString(),
+			configDirtySince: runtimeConfigChanged ? now : (current.configDirtySince ?? null),
+			updatedAt: now,
 		};
+
+		if (next.kind === 'dockerfile' && input.inlineDockerfile !== undefined) {
+			const inlineDir = this.getServiceInlineDir(next.projectId, next.id);
+			fs.mkdirSync(inlineDir, { recursive: true });
+			fs.writeFileSync(path.join(inlineDir, 'Dockerfile'), input.inlineDockerfile, 'utf8');
+		}
+		if (next.kind === 'compose' && input.inlineCompose !== undefined) {
+			const inlineDir = this.getServiceInlineDir(next.projectId, next.id);
+			fs.mkdirSync(inlineDir, { recursive: true });
+			fs.writeFileSync(path.join(inlineDir, 'compose.yml'), input.inlineCompose, 'utf8');
+		}
 
 		list[idx] = next;
 		this.writeServicesRaw(list);
@@ -467,6 +533,9 @@ export class GitDeployEngine {
 
 		this.writeServicesRaw(list.filter((s) => s.id !== serviceId));
 		this.envService.deleteProject(serviceId);
+		if (this.cloudflareHooks) {
+			await this.cloudflareHooks.onServiceDeleted(serviceId).catch(() => {});
+		}
 
 		if (removeFiles) {
 			try {
@@ -801,6 +870,7 @@ export class GitDeployEngine {
 				'xernerx.panel.service': service.id,
 				'xernerx.panel.service.slug': service.slug,
 			};
+			const deployedContainerIds: string[] = [];
 
 			if (service.kind === 'image') {
 				if (!service.image) throw new Error('Docker image reference is missing');
@@ -844,7 +914,141 @@ export class GitDeployEngine {
 					networkAliases: [service.networkAlias],
 					labels: commonLabels,
 				});
+				deployedContainerIds.push(created.id);
 				this.appendLog(record.id, 'system', `Container ${service.containerName} started (${created.id.slice(0, 12)}) on network ${project.networkName}.`);
+			} else if (service.kind === 'dockerfile' || service.kind === 'compose') {
+				const inlineDir = this.getServiceInlineDir(project.id, service.id);
+				fs.mkdirSync(inlineDir, { recursive: true });
+				const metaDir = this.getServiceMetaDir(project.id, service.id);
+				const envFilePath = path.join(metaDir, '.panel.env');
+				const envContent = `${this.envService.exportDotEnv(service.id, 'all')}\nXERNERX_PROJECT_NETWORK=${project.networkName}\n`;
+				fs.writeFileSync(envFilePath, envContent, { encoding: 'utf8', mode: 0o600 });
+
+				if (service.kind === 'dockerfile') {
+					const dockerfilePath = path.join(inlineDir, 'Dockerfile');
+					if (service.inlineDockerfile?.trim()) {
+						fs.writeFileSync(dockerfilePath, service.inlineDockerfile, 'utf8');
+					} else if (!fs.existsSync(dockerfilePath)) {
+						throw new Error('Inline Dockerfile content is missing');
+					}
+					record.detectedMode = 'dockerfile';
+					record.status = 'building';
+					this.updateDeploymentRecord(record);
+					this.updateServiceDeploymentState(service.id, { lastDeploymentId: record.id, lastDeploymentStatus: 'building' });
+					this.appendLog(record.id, 'system', `Building inline Dockerfile in ${inlineDir}`);
+					this.appendLog(record.id, 'system', `Injected ${Object.keys(runtimeEnv).length} runtime and ${Object.keys(buildEnv).length} build environment variable(s).`);
+
+					const imageTag = `xernerx-panel/${project.slug}-${service.slug}:inline`;
+					if (this.dryRunDocker) {
+						this.appendLog(record.id, 'system', '[dry-run] Skipping real Docker build and registering container via adapter.');
+						const existingContainers = await this.docker.listContainers(true);
+						for (const c of existingContainers) {
+							if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
+								await this.docker.removeContainer(c.id, true);
+							}
+						}
+						const created = await this.docker.createAndStartContainer({
+							name: service.containerName,
+							image: imageTag,
+							command: service.command,
+							env: runtimeEnv,
+							ports: service.ports,
+							volumes: service.volumes,
+							restartPolicy: service.restartPolicy,
+							networkName: project.networkName,
+							networkAliases: [service.networkAlias],
+							labels: commonLabels,
+						});
+						deployedContainerIds.push(created.id);
+					} else {
+						const buildArgs: string[] = ['build', '-f', dockerfilePath, '-t', imageTag];
+						for (const [k, v] of Object.entries(buildEnv)) {
+							buildArgs.push('--build-arg', `${k}=${v}`);
+						}
+						buildArgs.push(inlineDir);
+						await this.runCommandStream(record.id, 'docker', buildArgs, {
+							cwd: inlineDir,
+							redactTokens: Object.values(buildEnv).filter((v) => v.length > 6),
+						});
+
+						record.status = 'deploying';
+						this.updateDeploymentRecord(record);
+
+						const existingContainers = await this.docker.listContainers(true);
+						for (const c of existingContainers) {
+							if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
+								this.appendLog(record.id, 'system', `Replacing previous container ${c.name} (${c.shortId})...`);
+								await this.docker.removeContainer(c.id, true);
+							}
+						}
+
+						const created = await this.docker.createAndStartContainer({
+							name: service.containerName,
+							image: imageTag,
+							command: service.command,
+							env: runtimeEnv,
+							ports: service.ports,
+							volumes: service.volumes,
+							restartPolicy: service.restartPolicy,
+							networkName: project.networkName,
+							networkAliases: [service.networkAlias],
+							labels: commonLabels,
+						});
+						deployedContainerIds.push(created.id);
+						this.appendLog(record.id, 'system', `Container ${service.containerName} started (${created.id.slice(0, 12)}) on network ${project.networkName}.`);
+					}
+				} else {
+					const composePath = path.join(inlineDir, 'compose.yml');
+					if (service.inlineCompose?.trim()) {
+						fs.writeFileSync(composePath, service.inlineCompose, 'utf8');
+					} else if (!fs.existsSync(composePath)) {
+						throw new Error('Inline Compose YAML content is missing');
+					}
+					record.detectedMode = 'compose';
+					record.status = 'building';
+					this.updateDeploymentRecord(record);
+					this.updateServiceDeploymentState(service.id, { lastDeploymentId: record.id, lastDeploymentStatus: 'building' });
+					this.appendLog(record.id, 'system', `Deploying inline compose.yml in ${inlineDir}`);
+					this.appendLog(record.id, 'system', `Injected ${Object.keys(runtimeEnv).length} runtime environment variable(s).`);
+
+					if (this.dryRunDocker) {
+						this.appendLog(record.id, 'system', '[dry-run] Skipping docker compose up and registering container via adapter.');
+						const existingContainers = await this.docker.listContainers(true);
+						for (const c of existingContainers) {
+							if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
+								await this.docker.removeContainer(c.id, true);
+							}
+						}
+						const created = await this.docker.createAndStartContainer({
+							name: service.containerName,
+							image: `xernerx-panel/${project.slug}-${service.slug}:compose`,
+							env: runtimeEnv,
+							ports: service.ports,
+							volumes: service.volumes,
+							restartPolicy: service.restartPolicy,
+							networkName: project.networkName,
+							networkAliases: [service.networkAlias],
+							labels: { ...commonLabels, 'com.docker.compose.project': service.containerName },
+						});
+						deployedContainerIds.push(created.id);
+					} else {
+						const composeProjectName = service.containerName;
+						const composeArgs = ['compose', '-p', composeProjectName, '-f', composePath, '--env-file', envFilePath, 'up', '-d', '--build', '--remove-orphans'];
+						this.appendLog(record.id, 'system', `Running docker ${composeArgs.join(' ')}`);
+						record.status = 'deploying';
+						this.updateDeploymentRecord(record);
+						await this.runCommandStream(record.id, 'docker', composeArgs, { cwd: inlineDir });
+
+						const composeContainers = (await this.docker.listContainers(true)).filter((c) => c.labels['com.docker.compose.project'] === composeProjectName);
+						for (const c of composeContainers) {
+							const composeSvcName = c.labels['com.docker.compose.service'];
+							const aliases = [service.networkAlias, ...(composeSvcName ? [composeSvcName] : [])];
+							await this.docker.connectContainerToNetwork(project.networkName, c.id, aliases);
+							deployedContainerIds.push(c.id);
+							this.appendLog(record.id, 'system', `Attached compose container ${c.name} to shared network ${project.networkName}.`);
+						}
+					}
+				}
 			} else {
 				// Git Repository service
 				record.status = 'cloning';
@@ -883,7 +1087,7 @@ export class GitDeployEngine {
 
 				if (this.dryRunDocker) {
 					this.appendLog(record.id, 'system', '[dry-run] Skipping real Docker build/up and registering container via adapter.');
-					await this.docker.createAndStartContainer({
+					const created = await this.docker.createAndStartContainer({
 						name: service.containerName,
 						image: `xernerx-panel/${project.slug}-${service.slug}:${commit.commitSha || 'latest'}`,
 						env: runtimeEnv,
@@ -894,6 +1098,7 @@ export class GitDeployEngine {
 						networkAliases: [service.networkAlias],
 						labels: commonLabels,
 					});
+					deployedContainerIds.push(created.id);
 				} else if (strategy.mode === 'compose') {
 					const composeProjectName = service.containerName;
 					const composeArgs = ['compose', '-p', composeProjectName, '-f', strategy.filePath, '--env-file', envFilePath, 'up', '-d', '--build', '--remove-orphans'];
@@ -908,6 +1113,7 @@ export class GitDeployEngine {
 						const composeSvcName = c.labels['com.docker.compose.service'];
 						const aliases = [service.networkAlias, ...(composeSvcName ? [composeSvcName] : [])];
 						await this.docker.connectContainerToNetwork(project.networkName, c.id, aliases);
+						deployedContainerIds.push(c.id);
 						this.appendLog(record.id, 'system', `Attached compose container ${c.name} to shared network ${project.networkName}.`);
 					}
 				} else {
@@ -946,8 +1152,13 @@ export class GitDeployEngine {
 						networkAliases: [service.networkAlias],
 						labels: commonLabels,
 					});
+					deployedContainerIds.push(created.id);
 					this.appendLog(record.id, 'system', `Container ${service.containerName} started (${created.id.slice(0, 12)}) on network ${project.networkName}.`);
 				}
+			}
+
+			if (this.cloudflareHooks && deployedContainerIds.length > 0) {
+				await this.cloudflareHooks.onServiceDeployed(service.id, deployedContainerIds, (line) => this.appendLog(record.id, 'system', line));
 			}
 
 			record.status = 'running';
@@ -961,6 +1172,7 @@ export class GitDeployEngine {
 				lastCommitMessage: record.commitMessage,
 				lastDeployedAt: record.finishedAt,
 				envDirtySince: null,
+				configDirtySince: null,
 			});
 			this.appendLog(record.id, 'system', `Deployment succeeded in ${(record.durationMs / 1000).toFixed(1)}s.`);
 		} catch (err) {

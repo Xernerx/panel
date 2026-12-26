@@ -1,7 +1,7 @@
 /** @format */
 
 import React, { useEffect, useState } from 'react';
-import { ChevronRight, Download, FileCode2, FilePlus, Folder, FolderPlus, Loader2, RefreshCw, Save, Trash2, Upload } from 'lucide-react';
+import { ChevronRight, Download, FileArchive, FileCode2, FilePlus, Folder, FolderDown, FolderPlus, Loader2, RefreshCw, Save, Trash2, Upload } from 'lucide-react';
 import type { FileContentResponse, FileEntry, FileListResponse, FileRoot } from '@xernerx/panel-shared';
 import { apiFetch, formatBytes, getStoredToken } from '../lib/api';
 import { Button } from './suite/primitives';
@@ -28,6 +28,7 @@ export function FileBrowser({
 	const [draftContent, setDraftContent] = useState('');
 	const [dirty, setDirty] = useState(false);
 	const [saving, setSaving] = useState(false);
+	const [uploadingArchive, setUploadingArchive] = useState(false);
 
 	const loadRoots = async () => {
 		try {
@@ -183,21 +184,73 @@ export function FileBrowser({
 	};
 
 	const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-		const file = e.target.files?.[0];
-		if (!file || !selectedRoot) return;
-		const form = new FormData();
-		form.append('file', file);
+		const files = Array.from(e.target.files || []);
+		if (files.length === 0 || !selectedRoot) return;
+		let uploaded = 0;
 		try {
-			await apiFetch(`/api/v1/files/upload?rootId=${encodeURIComponent(selectedRoot)}&dir=${encodeURIComponent(currentPath)}`, {
-				method: 'POST',
-				body: form,
-			});
+			for (const file of files) {
+				const form = new FormData();
+				form.append('file', file);
+				await apiFetch(`/api/v1/files/upload?rootId=${encodeURIComponent(selectedRoot)}&dir=${encodeURIComponent(currentPath)}`, {
+					method: 'POST',
+					body: form,
+				});
+				uploaded += 1;
+			}
 			await loadDir(selectedRoot, currentPath);
-			notify('ok', `Uploaded ${file.name}`);
+			notify('ok', uploaded === 1 ? `Uploaded ${files[0]!.name}` : `Uploaded ${uploaded} files`);
 		} catch (err) {
 			notify('err', err instanceof Error ? err.message : 'Upload failed');
 		}
 		e.target.value = '';
+	};
+
+	const handleUploadArchive = async (e: React.ChangeEvent<HTMLInputElement>) => {
+		const file = e.target.files?.[0];
+		if (!file || !selectedRoot) return;
+		setUploadingArchive(true);
+		const form = new FormData();
+		form.append('file', file);
+		try {
+			const res = await apiFetch<{ ok: boolean; extractedFiles: number; extractedDirs: number }>(
+				`/api/v1/files/upload-archive?rootId=${encodeURIComponent(selectedRoot)}&dir=${encodeURIComponent(currentPath)}`,
+				{
+					method: 'POST',
+					body: form,
+				}
+			);
+			await loadDir(selectedRoot, currentPath);
+			notify('ok', `Extracted ${res.extractedFiles} file${res.extractedFiles === 1 ? '' : 's'} from ${file.name}`);
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Archive extraction failed');
+		} finally {
+			setUploadingArchive(false);
+		}
+		e.target.value = '';
+	};
+
+	const handleDownloadArchive = async (targetPath: string, labelName?: string) => {
+		if (!selectedRoot) return;
+		try {
+			const token = getStoredToken();
+			const res = await fetch(`/api/v1/files/download-archive?rootId=${encodeURIComponent(selectedRoot)}&path=${encodeURIComponent(targetPath)}`, {
+				credentials: 'include',
+				headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+			});
+			if (!res.ok) {
+				const body = (await res.json().catch(() => ({}))) as { error?: string };
+				throw new Error(body.error || `Archive download failed (${res.status})`);
+			}
+			const blob = await res.blob();
+			const url = URL.createObjectURL(blob);
+			const a = document.createElement('a');
+			a.href = url;
+			a.download = `${(labelName || targetPath.split('/').pop() || 'folder').replace(/[^a-zA-Z0-9._-]/g, '_')}.tar.gz`;
+			a.click();
+			URL.revokeObjectURL(url);
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Archive download failed');
+		}
 	};
 
 	const breadcrumbs = currentPath ? currentPath.split('/') : [];
@@ -247,10 +300,28 @@ export function FileBrowser({
 						<button type="button" onClick={handleCreateDir} title="New Folder" className={iconBtn}>
 							<FolderPlus className="h-3.5 w-3.5" />
 						</button>
-						<label title="Upload File" className={iconBtn}>
+						<label title="Upload File(s)" className={iconBtn}>
 							<Upload className="h-3.5 w-3.5" />
-							<input type="file" onChange={handleUpload} className="hidden" />
+							<input type="file" multiple onChange={handleUpload} className="hidden" />
 						</label>
+						<label title="Upload & Extract Archive (.zip / .tar.gz)" className={iconBtn}>
+							{uploadingArchive ? <Loader2 className="h-3.5 w-3.5 animate-spin text-(--accent)" /> : <FileArchive className="h-3.5 w-3.5" />}
+							<input
+								type="file"
+								accept=".zip,.tar,.tar.gz,.tgz,application/zip,application/gzip,application/x-tar"
+								disabled={uploadingArchive}
+								onChange={handleUploadArchive}
+								className="hidden"
+							/>
+						</label>
+						<button
+							type="button"
+							onClick={() => void handleDownloadArchive(currentPath, currentPath ? currentPath.split('/').pop() : 'workspace')}
+							title="Download Current Folder (.tar.gz)"
+							className={iconBtn}
+						>
+							<FolderDown className="h-3.5 w-3.5" />
+						</button>
 						<button type="button" onClick={() => void loadDir(selectedRoot, currentPath)} title="Refresh" className={iconBtn}>
 							<RefreshCw className={`h-3.5 w-3.5 ${loadingDir ? 'animate-spin text-(--accent)' : ''}`} />
 						</button>
@@ -328,8 +399,18 @@ export function FileBrowser({
 									)}
 									<span className="truncate font-mono text-(--text)">{entry.name}</span>
 								</button>
-								<div className="flex items-center gap-2 shrink-0">
+								<div className="flex items-center gap-1.5 shrink-0">
 									{entry.kind === 'file' && <span className="text-[11px] font-mono text-(--text-muted)">{formatBytes(entry.sizeBytes)}</span>}
+									{entry.kind === 'directory' && (
+										<button
+											type="button"
+											onClick={() => void handleDownloadArchive(entry.path, entry.name)}
+											className="cursor-pointer opacity-0 group-hover:opacity-100 p-1 rounded text-(--text-muted) hover:text-(--accent) transition"
+											title="Download Folder (.tar.gz)"
+										>
+											<FolderDown className="h-3.5 w-3.5" />
+										</button>
+									)}
 									<button
 										type="button"
 										onClick={() => void handleDelete(entry)}

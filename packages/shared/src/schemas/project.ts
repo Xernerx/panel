@@ -1,9 +1,10 @@
 import { z } from 'zod';
+import { ServiceDomainSchema } from './cloudflare.js';
 
 export const ProjectBuildModeSchema = z.enum(['auto', 'compose', 'dockerfile']);
 export type ProjectBuildMode = z.infer<typeof ProjectBuildModeSchema>;
 
-export const ServiceKindSchema = z.enum(['git', 'image']);
+export const ServiceKindSchema = z.enum(['git', 'image', 'dockerfile', 'compose']);
 export type ServiceKind = z.infer<typeof ServiceKindSchema>;
 
 export const ServicePresetSchema = z.enum(['custom', 'postgres', 'redis', 'mysql', 'mariadb', 'mongo']);
@@ -97,6 +98,9 @@ export const ProjectServiceSchema = z.object({
 	// Docker image fields (when kind === 'image')
 	image: z.string().max(255).optional(),
 	command: z.array(z.string()).default([]),
+	// Inline build definitions (when kind === 'dockerfile' | 'compose')
+	inlineDockerfile: z.string().max(100_000).optional(),
+	inlineCompose: z.string().max(100_000).optional(),
 	// Shared Docker networking & runtime
 	ports: z.array(ProjectPortMappingSchema).default([]),
 	volumes: z.array(ProjectVolumeMountSchema).default([]),
@@ -111,7 +115,9 @@ export const ProjectServiceSchema = z.object({
 	lastCommitMessage: z.string().optional(),
 	lastDeployedAt: z.string().optional(),
 	envDirtySince: z.string().nullable().optional(),
+	configDirtySince: z.string().nullable().optional(),
 	envCount: z.number().int().nonnegative().default(0),
+	domains: z.array(ServiceDomainSchema).default([]),
 	createdAt: z.string(),
 	updatedAt: z.string(),
 });
@@ -132,6 +138,8 @@ export const CreateProjectServiceInputSchema = z
 		autoDeployWebhook: z.boolean().default(true),
 		image: z.string().trim().min(1).max(255).optional(),
 		command: z.array(z.string()).default([]),
+		inlineDockerfile: z.string().max(100_000).optional(),
+		inlineCompose: z.string().max(100_000).optional(),
 		ports: z.array(ProjectPortMappingSchema).default([]),
 		volumes: z.array(ProjectVolumeMountSchema).default([]),
 		restartPolicy: z.enum(['no', 'always', 'unless-stopped', 'on-failure']).default('unless-stopped'),
@@ -153,6 +161,12 @@ export const CreateProjectServiceInputSchema = z
 		if (val.kind === 'image' && !val.image) {
 			ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Docker image reference is required for Image services', path: ['image'] });
 		}
+		if (val.kind === 'dockerfile' && !val.inlineDockerfile?.trim()) {
+			ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Dockerfile content is required for Dockerfile services', path: ['inlineDockerfile'] });
+		}
+		if (val.kind === 'compose' && !val.inlineCompose?.trim()) {
+			ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Docker Compose YAML content is required for Compose services', path: ['inlineCompose'] });
+		}
 	});
 export type CreateProjectServiceInput = z.infer<typeof CreateProjectServiceInputSchema>;
 
@@ -166,6 +180,8 @@ export const UpdateProjectServiceInputSchema = z.object({
 	dockerfilePath: z.string().trim().max(255).nullable().optional(),
 	image: z.string().trim().min(1).max(255).optional(),
 	command: z.array(z.string()).optional(),
+	inlineDockerfile: z.string().max(100_000).optional(),
+	inlineCompose: z.string().max(100_000).optional(),
 	ports: z.array(ProjectPortMappingSchema).optional(),
 	volumes: z.array(ProjectVolumeMountSchema).optional(),
 	restartPolicy: z.enum(['no', 'always', 'unless-stopped', 'on-failure']).optional(),
