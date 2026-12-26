@@ -1,0 +1,162 @@
+name: Release
+
+on:
+    push:
+        branches:
+            - main
+    workflow_dispatch:
+
+env:
+    FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+concurrency:
+    group: panel-release
+    cancel-in-progress: false
+
+jobs:
+    build:
+        uses: ./.github/workflows/build.yml
+
+    release:
+        name: Version Packages & Publish GitHub Release
+        needs: [build]
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  ref: main
+                  fetch-depth: 0
+                  token: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
+
+            - name: Setup Node
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+
+            - name: Install pnpm
+              run: npm install -g pnpm@12.30.1
+
+            - name: Install deps
+              run: pnpm install --frozen-lockfile
+
+            - name: Check pending changesets
+              id: check
+              shell: bash
+              run: |
+                  shopt -s nullglob
+                  CHANGESETS=()
+                  for f in .changeset/*.md; do
+                    base=$(basename "$f")
+                    if [[ "${base,,}" != "readme.md" ]]; then
+                      CHANGESETS+=("$f")
+                    fi
+                  done
+
+                  if [ "${#CHANGESETS[@]}" -gt 0 ]; then
+                    echo "has_changesets=true" >> "$GITHUB_OUTPUT"
+                    echo "Found ${#CHANGESETS[@]} pending changeset(s): ${CHANGESETS[*]}"
+                  else
+                    echo "has_changesets=false" >> "$GITHUB_OUTPUT"
+                    echo "No pending changesets found."
+                  fi
+
+            - name: Version packages & commit release
+              if: steps.check.outputs.has_changesets == 'true'
+              shell: bash
+              run: |
+                  set -e
+                  pnpm changeset:version
+
+                  NEW_VERSION=$(jq -r .version package.json)
+                  echo "NEW_VERSION=${NEW_VERSION}" >> "$GITHUB_ENV"
+
+                  if git status --porcelain | grep -q .; then
+                    git config user.name "github-actions[bot]"
+                    git config user.email "github-actions[bot]@users.noreply.github.com"
+                    git add -A
+                    git commit -m "chore(release): v${NEW_VERSION}"
+                    git push origin HEAD:refs/heads/main
+                  fi
+
+            - name: Resolve release version
+              if: env.NEW_VERSION == ''
+              shell: bash
+              run: |
+                  NEW_VERSION=$(jq -r .version package.json)
+                  echo "NEW_VERSION=${NEW_VERSION}" >> "$GITHUB_ENV"
+
+            - name: Create tag & GitHub Release
+              shell: bash
+              env:
+                  GH_TOKEN: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
+              run: |
+                  set -e
+                  TAG="v${NEW_VERSION}"
+
+                  if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+                    echo "Release ${TAG} already exists; nothing to publish."
+                    exit 0
+                  fi
+
+                  if [ "${{ steps.check.outputs.has_changesets }}" != "true" ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+                    echo "No changesets applied on this push; skipping release creation."
+                    exit 0
+                  fi
+
+                  git config user.name "github-actions[bot]"
+                  git config user.email "github-actions[bot]@users.noreply.github.com"
+
+                  if ! git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "${TAG}"; then
+                    git tag -f "${TAG}" HEAD
+                    git push origin "${TAG}"
+                  fi
+
+                  node --input-type=module << 'EOF' > /tmp/release-notes.md
+                  import fs from 'node:fs';
+
+                  const version = process.env.NEW_VERSION;
+                  const sources = [
+                    { label: 'Daemon (`@xernerx/panel-daemon`)', file: 'apps/daemon/CHANGELOG.md' },
+                    { label: 'Web UI (`@xernerx/panel-web`)', file: 'apps/web/CHANGELOG.md' },
+                    { label: 'Shared (`@xernerx/panel-shared`)', file: 'packages/shared/CHANGELOG.md' },
+                  ];
+
+                  const blocks = [];
+
+                  for (const src of sources) {
+                    if (!fs.existsSync(src.file)) continue;
+                    const raw = fs.readFileSync(src.file, 'utf8');
+                    const lines = raw.split(/\r?\n/);
+                    const startIdx = lines.findIndex((line) => line.trim() === `## ${version}`);
+                    if (startIdx === -1) continue;
+                    let endIdx = lines.length;
+                    for (let i = startIdx + 1; i < lines.length; i += 1) {
+                      if (/^##\s+/.test(lines[i])) {
+                        endIdx = i;
+                        break;
+                      }
+                    }
+                    const body = lines.slice(startIdx + 1, endIdx).join('\n').trim();
+                    if (body) {
+                      blocks.push(`## ${src.label}\n\n${body}`);
+                    }
+                  }
+
+                  if (blocks.length > 0) {
+                    process.stdout.write(blocks.join('\n\n---\n\n') + '\n');
+                  }
+                  EOF
+
+                  if [ -s /tmp/release-notes.md ]; then
+                    gh release create "${TAG}" \
+                      --repo "${{ github.repository }}" \
+                      --title "Xernerx Panel ${TAG}" \
+                      --notes-file /tmp/release-notes.md
+                  else
+                    gh release create "${TAG}" \
+                      --repo "${{ github.repository }}" \
+                      --title "Xernerx Panel ${TAG}" \
+                      --generate-notes
+                  fi

@@ -21,7 +21,7 @@
 		"commit": "node scripts/commit.mjs",
 		"changeset": "changeset",
 		"changeset:status": "changeset status",
-		"changeset:version": "changeset version",
+		"changeset:version": "changeset version && node scripts/sync-root-version.mjs",
 		"changeset:tag": "changeset tag"
 	},
 	"devDependencies": {

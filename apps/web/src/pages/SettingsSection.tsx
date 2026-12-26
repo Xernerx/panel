@@ -16,6 +16,8 @@ import { Badge, Button, Input } from '../components/suite/primitives';
 import { apiFetch } from '../lib/api';
 import { UsersSection } from './UsersSection';
 
+type SettingsSubTab = 'general' | 'cloudflare' | 'pulse' | 'users';
+
 export function SettingsSection({
 	currentUser,
 	canManageUsers,
@@ -32,7 +34,7 @@ export function SettingsSection({
 	onStatusChange: () => void;
 }) {
 	const showUsersTab = Boolean(canManageUsers && currentUser);
-	const [subTab, setSubTab] = useState<'general' | 'users'>(canManageSettings || !showUsersTab ? 'general' : 'users');
+	const [subTab, setSubTab] = useState<SettingsSubTab>(canManageSettings || !showUsersTab ? 'general' : 'users');
 	const [pulse, setPulse] = useState<PulseLinkStatus | null>(null);
 	const [headless, setHeadless] = useState<PulseHeadlessStatus | null>(null);
 	const [settingsName, setSettingsName] = useState('');
@@ -301,6 +303,14 @@ export function SettingsSection({
 		void loadUpdateStatus(false);
 	}, [canManageSettings]);
 
+	useEffect(() => {
+		if (!canManageSettings && showUsersTab && subTab !== 'users') {
+			setSubTab('users');
+		} else if (!showUsersTab && subTab === 'users') {
+			setSubTab('general');
+		}
+	}, [canManageSettings, showUsersTab, subTab]);
+
 	const handlePulseLogin = async (e: React.FormEvent) => {
 		e.preventDefault();
 		setBusy(true);
@@ -363,6 +373,7 @@ export function SettingsSection({
 	};
 
 	const headlessExternalUrl = headless ? `${window.location.protocol}//${window.location.hostname}:${headless.port}` : '';
+	const showTabs = canManageSettings || showUsersTab;
 
 	return (
 		<div className="space-y-5">
@@ -378,130 +389,83 @@ export function SettingsSection({
 				<h2 className="text-base font-bold text-(--text)">Server Settings</h2>
 			</div>
 
-			{/* Underline Tabs: only shown when Local Users management applies */}
-			{showUsersTab && (
-				<div className="flex gap-5 border-b border-(--border)/12">
+			{/* Underline Tabs */}
+			{showTabs && (
+				<div className="flex flex-wrap gap-5 border-b border-(--border)/12">
 					{canManageSettings && (
+						<>
+							<button
+								type="button"
+								onClick={() => setSubTab('general')}
+								className={`relative inline-flex cursor-pointer items-center gap-1.5 pb-2.5 text-xs font-semibold transition ${
+									subTab === 'general' ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
+								}`}
+							>
+								<Server className={`h-3.5 w-3.5 ${subTab === 'general' ? 'text-(--accent)' : ''}`} />
+								<span>General</span>
+								{updateInfo?.updateAvailable && <span className="h-1.5 w-1.5 rounded-full bg-(--accent)" title="Update available" />}
+								{subTab === 'general' && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-(--accent)" />}
+							</button>
+
+							<button
+								type="button"
+								onClick={() => setSubTab('cloudflare')}
+								className={`relative inline-flex cursor-pointer items-center gap-1.5 pb-2.5 text-xs font-semibold transition ${
+									subTab === 'cloudflare' ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
+								}`}
+							>
+								<Cloud className={`h-3.5 w-3.5 ${subTab === 'cloudflare' ? 'text-(--accent)' : ''}`} />
+								<span>Cloudflare</span>
+								{cfStatus?.configured && (
+									<span
+										className={`h-1.5 w-1.5 rounded-full ${cfStatus.containerStatus === 'running' ? 'bg-[var(--accent-green)]' : 'bg-[var(--accent-orange)]'}`}
+										title={`cloudflared: ${cfStatus.containerStatus}`}
+									/>
+								)}
+								{subTab === 'cloudflare' && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-(--accent)" />}
+							</button>
+
+							<button
+								type="button"
+								onClick={() => setSubTab('pulse')}
+								className={`relative inline-flex cursor-pointer items-center gap-1.5 pb-2.5 text-xs font-semibold transition ${
+									subTab === 'pulse' ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
+								}`}
+							>
+								<Radio className={`h-3.5 w-3.5 ${subTab === 'pulse' ? 'text-(--accent)' : ''}`} />
+								<span>Pulse</span>
+								{pulse?.linked && (
+									<span
+										className={`h-1.5 w-1.5 rounded-full ${pulse.connected ? 'bg-[var(--accent-green)]' : 'bg-[var(--accent-orange)]'}`}
+										title={pulse.connected ? 'Connected to Pulse' : 'Reconnecting to Pulse'}
+									/>
+								)}
+								{subTab === 'pulse' && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-(--accent)" />}
+							</button>
+						</>
+					)}
+					{showUsersTab && (
 						<button
 							type="button"
-							onClick={() => setSubTab('general')}
+							onClick={() => setSubTab('users')}
 							className={`relative inline-flex cursor-pointer items-center gap-1.5 pb-2.5 text-xs font-semibold transition ${
-								subTab === 'general' ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
+								subTab === 'users' ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
 							}`}
 						>
-							<Server className={`h-3.5 w-3.5 ${subTab === 'general' ? 'text-(--accent)' : ''}`} /> General &amp; Pulse
-							{subTab === 'general' && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-(--accent)" />}
+							<Users className={`h-3.5 w-3.5 ${subTab === 'users' ? 'text-(--accent)' : ''}`} />
+							<span>Users</span>
+							{subTab === 'users' && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-(--accent)" />}
 						</button>
 					)}
-					<button
-						type="button"
-						onClick={() => setSubTab('users')}
-						className={`relative inline-flex cursor-pointer items-center gap-1.5 pb-2.5 text-xs font-semibold transition ${
-							subTab === 'users' ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
-						}`}
-					>
-						<Users className={`h-3.5 w-3.5 ${subTab === 'users' ? 'text-(--accent)' : ''}`} /> Users
-						{subTab === 'users' && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-(--accent)" />}
-					</button>
 				</div>
 			)}
 
 			{showUsersTab && subTab === 'users' && currentUser ? (
 				<UsersSection currentUser={currentUser} notify={notify} />
-			) : (
-				<div className="max-w-3xl divide-y divide-(--border)/12">
-					{/* Software Updates */}
-					<div className="pb-6 space-y-3">
-						<div className="flex flex-wrap items-center justify-between gap-3">
-							<div>
-								<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-									<Download className="h-4 w-4 text-(--accent)" /> Xernerx Panel Updates
-								</h3>
-								<p className="text-xs text-(--text-muted) mt-0.5 font-mono">
-									v{updateInfo?.currentVersion || '0.1.0'}
-									{updateInfo?.currentCommit ? ` (${updateInfo.currentCommit})` : ''}
-									{updateInfo?.latestCommit && updateInfo.latestCommit !== updateInfo.currentCommit ? ` → ${updateInfo.latestCommit}` : ''}
-								</p>
-							</div>
-							{updateInfo && (
-								<Badge variant={applyingUpdate || updateInfo.updating ? 'orange' : updateInfo.updateAvailable ? 'accent' : 'green'}>
-									{applyingUpdate || updateInfo.updating
-										? 'Updating...'
-										: updateInfo.updateAvailable
-											? updateInfo.behindCount > 0
-												? `${updateInfo.behindCount} update${updateInfo.behindCount === 1 ? '' : 's'} available`
-												: 'Update available'
-											: 'Up to date'}
-								</Badge>
-							)}
-						</div>
-
-						{updateInfo?.latestCommitMessage && updateInfo.updateAvailable && (
-							<div className="text-xs text-(--text-muted) font-mono truncate">Latest: {updateInfo.latestCommitMessage}</div>
-						)}
-						{updateInfo?.error && <div className="text-xs text-[var(--accent-red)] font-mono">{updateInfo.error}</div>}
-
-						<div className="flex flex-wrap items-center gap-2">
-							<Button size="sm" variant="ghost" disabled={checkingUpdate || applyingUpdate} onClick={() => void loadUpdateStatus(true)}>
-								<RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} /> Check for Updates
-							</Button>
-							{updateInfo?.canSelfUpdate && (
-								<Button
-									size="sm"
-									variant={updateInfo.updateAvailable ? 'primary' : 'secondary'}
-									loading={applyingUpdate}
-									onClick={() => void triggerPanelUpdate(!updateInfo.updateAvailable)}
-								>
-									<Download className="h-3.5 w-3.5" />
-									{applyingUpdate ? 'Updating & Restarting...' : updateInfo.updateAvailable ? 'Update Now' : 'Pull & Rebuild'}
-								</Button>
-							)}
-						</div>
-
-						{updateInfo?.lastLog && (applyingUpdate || updateInfo.updating) && (
-							<pre className="rounded-2xl border border-(--border)/12 bg-(--background)/70 p-3 font-mono text-[11px] text-(--text-muted) max-h-40 overflow-auto whitespace-pre-wrap">
-								{updateInfo.lastLog}
-							</pre>
-						)}
-					</div>
-
-					{/* Server Identity & Cloudflare Domain */}
-					<form
-						onSubmit={async (e) => {
-							e.preventDefault();
-							try {
-								await apiFetch('/api/v1/system/settings', {
-									method: 'PATCH',
-									body: JSON.stringify({ serverName: settingsName.trim(), cloudflareDomain: cloudflareDomain.trim() || null }),
-								});
-								onStatusChange();
-								notify('ok', 'Server settings saved');
-							} catch (err) {
-								notify('err', err instanceof Error ? err.message : 'Save failed');
-							}
-						}}
-						className="py-6 space-y-3"
-					>
-						<div className="flex items-center gap-2">
-							<Globe className="h-4 w-4 text-(--accent)" />
-							<h3 className="text-sm font-bold text-(--text)">Server Identity &amp; Cloudflare Domain</h3>
-						</div>
-						<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-							<Input required value={settingsName} onChange={(e) => setSettingsName(e.target.value)} placeholder="Server Name (e.g. three-dummi)" />
-							<Input
-								value={cloudflareDomain}
-								onChange={(e) => setCloudflareDomain(e.target.value)}
-								placeholder="Cloudflare Domain (e.g. panel.yourdomain.com)"
-								className="font-mono"
-							/>
-						</div>
-						<Button type="submit" size="sm">
-							<Save className="h-3.5 w-3.5" /> Save
-						</Button>
-					</form>
-
+			) : subTab === 'cloudflare' && canManageSettings ? (
+				<div className="max-w-3xl">
 					{/* Cloudflare Tunnels (Zero-Traefik) */}
-					<div className="py-6 space-y-4">
+					<div className="space-y-4">
 						<div className="flex flex-wrap items-center justify-between gap-3">
 							<div>
 								<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
@@ -716,9 +680,11 @@ export function SettingsSection({
 							</form>
 						)}
 					</div>
-
+				</div>
+			) : subTab === 'pulse' && canManageSettings ? (
+				<div className="max-w-3xl divide-y divide-(--border)/12">
 					{/* Xernerx Pulse Master Link */}
-					<div className="py-6 space-y-4">
+					<div className="pb-6 space-y-4">
 						<div className="flex flex-wrap items-center justify-between gap-3">
 							<div>
 								<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
@@ -836,7 +802,7 @@ export function SettingsSection({
 					</div>
 
 					{/* Pulse Headless Companion (:4050) */}
-					<div className="py-6 space-y-3">
+					<div className="pt-6 space-y-3">
 						<div className="flex flex-wrap items-center justify-between gap-3">
 							<div>
 								<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
@@ -888,6 +854,98 @@ export function SettingsSection({
 								</div>
 								{headless.lastError && <div className="text-[var(--accent-red)] font-mono">{headless.lastError}</div>}
 							</div>
+						)}
+					</div>
+				</div>
+			) : (
+				<div className="max-w-3xl divide-y divide-(--border)/12">
+					{/* Server Identity & Cloudflare Domain */}
+					<form
+						onSubmit={async (e) => {
+							e.preventDefault();
+							try {
+								await apiFetch('/api/v1/system/settings', {
+									method: 'PATCH',
+									body: JSON.stringify({ serverName: settingsName.trim(), cloudflareDomain: cloudflareDomain.trim() || null }),
+								});
+								onStatusChange();
+								notify('ok', 'Server settings saved');
+							} catch (err) {
+								notify('err', err instanceof Error ? err.message : 'Save failed');
+							}
+						}}
+						className="pb-6 space-y-3"
+					>
+						<div className="flex items-center gap-2">
+							<Globe className="h-4 w-4 text-(--accent)" />
+							<h3 className="text-sm font-bold text-(--text)">Server Identity &amp; Cloudflare Domain</h3>
+						</div>
+						<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+							<Input required value={settingsName} onChange={(e) => setSettingsName(e.target.value)} placeholder="Server Name (e.g. three-dummi)" />
+							<Input
+								value={cloudflareDomain}
+								onChange={(e) => setCloudflareDomain(e.target.value)}
+								placeholder="Cloudflare Domain (e.g. panel.yourdomain.com)"
+								className="font-mono"
+							/>
+						</div>
+						<Button type="submit" size="sm">
+							<Save className="h-3.5 w-3.5" /> Save
+						</Button>
+					</form>
+
+					{/* Software Updates */}
+					<div className={`${currentUser?.authType === 'local' ? 'py-6' : 'pt-6'} space-y-3`}>
+						<div className="flex flex-wrap items-center justify-between gap-3">
+							<div>
+								<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
+									<Download className="h-4 w-4 text-(--accent)" /> Xernerx Panel Updates
+								</h3>
+								<p className="text-xs text-(--text-muted) mt-0.5 font-mono">
+									v{updateInfo?.currentVersion || '0.1.0'}
+									{updateInfo?.currentCommit ? ` (${updateInfo.currentCommit})` : ''}
+									{updateInfo?.latestCommit && updateInfo.latestCommit !== updateInfo.currentCommit ? ` → ${updateInfo.latestCommit}` : ''}
+								</p>
+							</div>
+							{updateInfo && (
+								<Badge variant={applyingUpdate || updateInfo.updating ? 'orange' : updateInfo.updateAvailable ? 'accent' : 'green'}>
+									{applyingUpdate || updateInfo.updating
+										? 'Updating...'
+										: updateInfo.updateAvailable
+											? updateInfo.behindCount > 0
+												? `${updateInfo.behindCount} update${updateInfo.behindCount === 1 ? '' : 's'} available`
+												: 'Update available'
+											: 'Up to date'}
+								</Badge>
+							)}
+						</div>
+
+						{updateInfo?.latestCommitMessage && updateInfo.updateAvailable && (
+							<div className="text-xs text-(--text-muted) font-mono truncate">Latest: {updateInfo.latestCommitMessage}</div>
+						)}
+						{updateInfo?.error && <div className="text-xs text-[var(--accent-red)] font-mono">{updateInfo.error}</div>}
+
+						<div className="flex flex-wrap items-center gap-2">
+							<Button size="sm" variant="ghost" disabled={checkingUpdate || applyingUpdate} onClick={() => void loadUpdateStatus(true)}>
+								<RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} /> Check for Updates
+							</Button>
+							{updateInfo?.canSelfUpdate && (
+								<Button
+									size="sm"
+									variant={updateInfo.updateAvailable ? 'primary' : 'secondary'}
+									loading={applyingUpdate}
+									onClick={() => void triggerPanelUpdate(!updateInfo.updateAvailable)}
+								>
+									<Download className="h-3.5 w-3.5" />
+									{applyingUpdate ? 'Updating & Restarting...' : updateInfo.updateAvailable ? 'Update Now' : 'Pull & Rebuild'}
+								</Button>
+							)}
+						</div>
+
+						{updateInfo?.lastLog && (applyingUpdate || updateInfo.updating) && (
+							<pre className="rounded-2xl border border-(--border)/12 bg-(--background)/70 p-3 font-mono text-[11px] text-(--text-muted) max-h-40 overflow-auto whitespace-pre-wrap">
+								{updateInfo.lastLog}
+							</pre>
 						)}
 					</div>
 
