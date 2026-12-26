@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { ConnectCloudflareInputSchema, CreateServiceDomainInputSchema, SetupCloudflareTunnelInputSchema, UpdateServiceDomainInputSchema } from '@xernerx/panel-shared';
 import type { PanelAuthService } from '../auth/service.js';
+import type { PulseBridge } from '../bridge/pulse-bridge.js';
 import { CloudflareTunnelError, type CloudflareTunnelService } from '../cloudflare/service.js';
 import type { GitDeployEngine } from '../git/engine.js';
 
@@ -11,7 +12,13 @@ function handleCfError(err: unknown): { code: number; error: string } {
 	return { code: 500, error: err instanceof Error ? err.message : 'Cloudflare Tunnel operation failed' };
 }
 
-export async function registerCloudflareRoutes(app: FastifyInstance, auth: PanelAuthService, cloudflare: CloudflareTunnelService, gitEngine: GitDeployEngine): Promise<void> {
+export async function registerCloudflareRoutes(
+	app: FastifyInstance,
+	auth: PanelAuthService,
+	cloudflare: CloudflareTunnelService,
+	gitEngine: GitDeployEngine,
+	pulseBridge?: PulseBridge
+): Promise<void> {
 	// -------------------------------------------------------------------------
 	// Server-level Cloudflare Tunnel configuration
 	// -------------------------------------------------------------------------
@@ -58,6 +65,13 @@ export async function registerCloudflareRoutes(app: FastifyInstance, auth: Panel
 		}
 		try {
 			const status = await cloudflare.setupTunnel(parsed.data);
+			if (parsed.data.exposePanelHost !== undefined) {
+				const cleanHost = status.exposePanelHost?.trim().toLowerCase();
+				auth.saveServerSettings({ cloudflareDomain: cleanHost || undefined });
+				pulseBridge?.updateLinkedServerMeta({
+					panelPublicUrl: cleanHost ? `https://${cleanHost}` : null,
+				});
+			}
 			return { status };
 		} catch (err) {
 			const e = handleCfError(err);

@@ -43,6 +43,14 @@ function detectOsKind(): 'linux' | 'windows' | 'macos' | 'unknown' {
 	return 'unknown';
 }
 
+function normalizePublicPanelUrl(raw?: string | null): string | undefined {
+	if (!raw) return undefined;
+	const trimmed = raw.trim().replace(/\/+$/, '');
+	if (!trimmed) return undefined;
+	if (/^https?:\/\//i.test(trimmed)) return trimmed;
+	return `https://${trimmed}`;
+}
+
 function getCpuPercentSample(): number {
 	const load = os.loadavg()[0] || 0;
 	const cores = os.cpus().length || 1;
@@ -61,6 +69,8 @@ export class PulseBridge {
 	private readonly docker: DockerAdapter;
 	private readonly gitEngine: GitDeployEngine;
 	private readonly internalBridgeToken: string;
+	private readonly getServerSettings?: () => { serverName?: string; cloudflareDomain?: string };
+	private readonly getSharedPulseUsernames?: () => string[];
 	private app: FastifyInstance | null = null;
 	private ws: WebSocket | null = null;
 	private running = false;
@@ -72,21 +82,60 @@ export class PulseBridge {
 	private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 	private readonly activeStreams = new Map<string, StreamHandle>();
 
-	constructor(options: { vault: PanelVault; daemonConfig: PanelDaemonConfig; docker: DockerAdapter; gitEngine: GitDeployEngine; internalBridgeToken: string }) {
+	constructor(options: {
+		vault: PanelVault;
+		daemonConfig: PanelDaemonConfig;
+		docker: DockerAdapter;
+		gitEngine: GitDeployEngine;
+		internalBridgeToken: string;
+		getServerSettings?: () => { serverName?: string; cloudflareDomain?: string };
+		getSharedPulseUsernames?: () => string[];
+	}) {
 		this.vault = options.vault;
 		this.daemonConfig = options.daemonConfig;
 		this.docker = options.docker;
 		this.gitEngine = options.gitEngine;
 		this.internalBridgeToken = options.internalBridgeToken;
+		this.getServerSettings = options.getServerSettings;
+		this.getSharedPulseUsernames = options.getSharedPulseUsernames;
 	}
 
 	public attachApp(app: FastifyInstance): void {
 		this.app = app;
 	}
 
+	private resolveEffectiveMeta(link: StoredPulseLink): { serverName: string; panelPublicUrl?: string } {
+		const settings = this.getServerSettings?.();
+		const serverName = settings?.serverName?.trim() || link.serverName || os.hostname();
+		const panelPublicUrl = normalizePublicPanelUrl(settings?.cloudflareDomain) ?? normalizePublicPanelUrl(link.panelPublicUrl);
+		return { serverName, panelPublicUrl };
+	}
+
+	public updateLinkedServerMeta(patch: { serverName?: string; panelPublicUrl?: string | null }): void {
+		const current = this.readStored();
+		if (!this.isLinked()) return;
+		const nextPublicUrl =
+			patch.panelPublicUrl === null ? undefined : patch.panelPublicUrl !== undefined ? normalizePublicPanelUrl(patch.panelPublicUrl) : current.panelPublicUrl;
+		const nextName = patch.serverName?.trim() || current.serverName;
+
+		const changed = nextName !== current.serverName || nextPublicUrl !== current.panelPublicUrl;
+		if (!changed) return;
+
+		this.vault.writeJson(PULSE_LINK_FILE, {
+			...current,
+			serverName: nextName,
+			panelPublicUrl: nextPublicUrl,
+		} satisfies StoredPulseLink);
+
+		const shared = this.getSharedPulseUsernames ? this.getSharedPulseUsernames() : [];
+		void this.syncSharedUsers(shared);
+		this.restart();
+	}
+
 	public async syncSharedUsers(sharedWithUsernames: string[]): Promise<void> {
 		const link = this.readStored();
 		if (!link.apiBaseUrl || !link.encryptedServerToken) return;
+		const effective = this.resolveEffectiveMeta(link);
 		try {
 			const serverToken = this.vault.decrypt(link.encryptedServerToken);
 			await fetch(`${link.apiBaseUrl.replace(/\/+$/, '')}/api/servers/sync-shares`, {
@@ -97,11 +146,11 @@ export class PulseBridge {
 				},
 				body: JSON.stringify({
 					serverId: link.serverId,
-					name: link.serverName,
+					name: effective.serverName,
 					hostname: os.hostname(),
 					hostIp: detectLanIp(),
 					panelPort: link.panelPort || this.daemonConfig.port,
-					panelPublicUrl: link.panelPublicUrl,
+					panelPublicUrl: effective.panelPublicUrl ?? null,
 					os: detectOsKind(),
 					osVersion: os.release(),
 					sharedWithUsernames,
@@ -130,6 +179,7 @@ export class PulseBridge {
 
 	public getPublicConfig(): PulseLinkConfig {
 		const s = this.readStored();
+		const effective = this.resolveEffectiveMeta(s);
 		return {
 			apiBaseUrl: s.apiBaseUrl,
 			relayWsUrl: s.relayWsUrl,
@@ -138,9 +188,9 @@ export class PulseBridge {
 			serverId: s.serverId,
 			siteId: s.siteId,
 			siteName: s.siteName,
-			serverName: s.serverName,
+			serverName: effective.serverName,
 			panelPort: s.panelPort,
-			panelPublicUrl: s.panelPublicUrl,
+			panelPublicUrl: effective.panelPublicUrl,
 			hasServerToken: Boolean(s.encryptedServerToken),
 		};
 	}
@@ -261,24 +311,28 @@ export class PulseBridge {
 				this.connected = true;
 				this.reconnectAttempt = 0;
 				this.lastError = undefined;
+				const effective = this.resolveEffectiveMeta(cfg);
 				const token = cfg.encryptedServerToken ? this.vault.decrypt(cfg.encryptedServerToken) : undefined;
 				this.sendJson({
 					type: 'panel:hello',
 					userId: cfg.userId,
 					serverId: cfg.serverId,
 					siteId: cfg.siteId,
-					name: cfg.serverName,
+					name: effective.serverName,
 					hostname: os.hostname(),
 					hostIp: detectLanIp(),
 					lanIp: detectLanIp(),
 					panelPort: cfg.panelPort,
-					panelPublicUrl: cfg.panelPublicUrl,
+					panelPublicUrl: effective.panelPublicUrl,
 					headlessPort: this.daemonConfig.pulseHeadlessPort,
 					os: detectOsKind(),
 					osVersion: os.release(),
 					appVersion: 'panel-0.1.0',
 					serverToken: token,
 				});
+				if (this.getSharedPulseUsernames) {
+					void this.syncSharedUsers(this.getSharedPulseUsernames());
+				}
 				void this.sendTelemetry();
 				if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
 				this.heartbeatTimer = setInterval(() => void this.sendTelemetry(), 15_000);

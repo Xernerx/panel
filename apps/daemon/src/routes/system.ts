@@ -121,6 +121,10 @@ export async function registerSystemRoutes(
 					}
 				: {}),
 		});
+		deps.pulseBridge.updateLinkedServerMeta({
+			serverName: next.serverName,
+			panelPublicUrl: next.cloudflareDomain ? `https://${next.cloudflareDomain}` : null,
+		});
 		return { ok: true, settings: next };
 	});
 }

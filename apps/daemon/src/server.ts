@@ -93,6 +93,8 @@ export async function createPanelServer(options?: {
 		docker,
 		gitEngine,
 		internalBridgeToken: auth.internalBridgeToken,
+		getServerSettings: () => auth.getServerSettings(),
+		getSharedPulseUsernames: () => gitEngine.getAllAllowedPulseUsernames(auth.getPulseAdmins()),
 	});
 
 	const app = Fastify({ logger: config.logger, bodyLimit: 10 * 1024 * 1024 });
@@ -112,7 +114,7 @@ export async function createPanelServer(options?: {
 	await registerProjectRoutes(app, auth, gitEngine, {
 		onSharesChanged: (usernames) => void pulseBridge.syncSharedUsers(usernames),
 	});
-	await registerCloudflareRoutes(app, auth, cloudflare, gitEngine);
+	await registerCloudflareRoutes(app, auth, cloudflare, gitEngine, pulseBridge);
 	await registerEnvRoutes(app, auth, envService, gitEngine);
 	await registerFileRoutes(app, auth, fileService, gitEngine);
 	await registerPulseRoutes(app, { config, auth, pulseBridge, headlessSupervisor });

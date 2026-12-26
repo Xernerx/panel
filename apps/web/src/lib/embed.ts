@@ -2,12 +2,14 @@
 
 const XERNERX_ORIGIN_RE = /^https:\/\/([a-z0-9-]+\.)*xernerx\.com$/i;
 const LOOPBACK_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+const ELECTRON_PULSE_ORIGIN = 'app://pulse';
 
 let cachedParentOrigin: string | null = null;
 
 export function isAllowedPulseParentOrigin(origin: string): boolean {
 	if (!origin || origin === 'null') return false;
 	if (typeof window !== 'undefined' && origin === window.location.origin) return true;
+	if (origin === ELECTRON_PULSE_ORIGIN) return true;
 	if (XERNERX_ORIGIN_RE.test(origin)) return true;
 	if (LOOPBACK_ORIGIN_RE.test(origin)) return true;
 	return false;
