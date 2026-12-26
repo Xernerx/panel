@@ -544,7 +544,7 @@ describe('Xernerx Panel Daemon', () => {
 		fs.writeFileSync(path.join(mountDir, 'cloudflare-domains.json'), '[]');
 
 		const calls: Array<{ method: string; url: string; body?: unknown }> = [];
-		const dnsRecords = new Map<string, { id: string; name: string; content: string }>();
+		const dnsRecords = new Map<string, { id: string; type?: string; name: string; content?: string; proxied?: boolean; data?: Record<string, unknown> }>();
 		let lastIngress: Array<Record<string, unknown>> = [];
 
 		const mockCfFetch: FetchLike = async (input, init) => {
@@ -576,9 +576,9 @@ describe('Xernerx Panel Daemon', () => {
 				return jsonRes([]);
 			}
 			if (method === 'POST' && url.endsWith('/zones/zone-1/dns_records')) {
-				const rec = body as { name: string; content: string };
+				const rec = body as { type?: string; name: string; content?: string; proxied?: boolean; data?: Record<string, unknown> };
 				const id = `dns-${dnsRecords.size + 1}`;
-				dnsRecords.set(id, { id, name: rec.name, content: rec.content });
+				dnsRecords.set(id, { id, type: rec.type, name: rec.name, content: rec.content, proxied: rec.proxied, data: rec.data });
 				return jsonRes({ id, ...rec });
 			}
 			if (method === 'DELETE' && url.includes('/zones/zone-1/dns_records/')) {
@@ -744,6 +744,70 @@ describe('Xernerx Panel Daemon', () => {
 		expect(lastIngress.some((r) => r.hostname === 'stremio.example.com')).toBe(true);
 		expect(lastIngress[lastIngress.length - 1]).toEqual({ service: 'http_status:404' });
 
+		// Enable Direct DNS (A-records) with public IP and create a DNS-only A + SRV record (e.g. Minecraft)
+		const directDnsCfgRes = await panel.app.inject({
+			method: 'PATCH',
+			url: '/api/v1/cloudflare/direct-dns',
+			headers: ownerHeaders,
+			payload: { enabled: true, publicIpOverride: '172.239.6.77' },
+		});
+		expect(directDnsCfgRes.statusCode).toBe(200);
+		expect((directDnsCfgRes.json() as { status: { directDnsEnabled: boolean; effectivePublicIp: string } }).status).toMatchObject({
+			directDnsEnabled: true,
+			effectivePublicIp: '172.239.6.77',
+		});
+
+		const dnsDomRes = await panel.app.inject({
+			method: 'POST',
+			url: `/api/v1/services/${stremio.id}/domains`,
+			headers: ownerHeaders,
+			payload: {
+				mode: 'dns',
+				hostname: 'play.example.com',
+				zoneId: 'zone-1',
+				hostPort: 25565,
+				protocol: 'tcp',
+				srv: { service: '_minecraft', proto: '_tcp', priority: 0, weight: 5 },
+			},
+		});
+		expect(dnsDomRes.statusCode).toBe(201);
+		const dnsDom = (dnsDomRes.json() as { domain: { id: string; mode: string; dnsRecordId?: string; srvRecordId?: string; targetIp?: string } }).domain;
+		expect(dnsDom.mode).toBe('dns');
+		expect(dnsDom.targetIp).toBe('172.239.6.77');
+		expect(dnsDom.dnsRecordId).toBeTruthy();
+		expect(dnsDom.srvRecordId).toBeTruthy();
+
+		const allDnsValues = Array.from(dnsRecords.values());
+		expect(allDnsValues.some((r) => r.type === 'A' && r.name === 'play.example.com' && r.content === '172.239.6.77' && r.proxied === false)).toBe(true);
+		expect(allDnsValues.some((r) => r.type === 'SRV' && r.name === '_minecraft._tcp.play.example.com' && r.data?.port === 25565 && r.data?.target === 'play.example.com')).toBe(
+			true
+		);
+		// Direct DNS domains must NOT be added into Cloudflare Tunnel ingress
+		expect(lastIngress.some((r) => r.hostname === 'play.example.com')).toBe(false);
+
+		// Global Domains & Used Ports overview endpoint
+		const overviewDomRes = await panel.app.inject({
+			method: 'GET',
+			url: '/api/v1/cloudflare/domains',
+			headers: ownerHeaders,
+		});
+		expect(overviewDomRes.statusCode).toBe(200);
+		const overviewDom = overviewDomRes.json() as {
+			domains: Array<{ hostname: string; projectName: string; serviceName: string }>;
+			ports: Array<{ hostPort: number; kind: string }>;
+		};
+		expect(overviewDom.domains.some((d) => d.hostname === 'play.example.com' && d.projectName === 'media' && d.serviceName === 'stremio')).toBe(true);
+		expect(overviewDom.ports.some((p) => p.kind === 'system' && p.hostPort === 4060)).toBe(true);
+
+		// Deleting the Direct DNS domain cleans up both A and SRV records in Cloudflare
+		const delDnsRes = await panel.app.inject({
+			method: 'DELETE',
+			url: `/api/v1/services/${stremio.id}/domains/${dnsDom.id}`,
+			headers: ownerHeaders,
+		});
+		expect(delDnsRes.statusCode).toBe(200);
+		expect(dnsRecords.size).toBe(1);
+
 		// FileBrowser blocks cloudflare-config.json & cloudflare-domains.json
 		for (const f of ['cloudflare-config.json', 'cloudflare-domains.json']) {
 			const res = await panel.app.inject({
@@ -845,6 +909,41 @@ describe('Xernerx Panel Daemon', () => {
 			await new Promise((r) => setTimeout(r, 30));
 		}
 		expect(panel.gitEngine.getDeployment(compDep.id)?.status).toBe('running');
+
+		// Empty Folder service -> upload standalone main.js (no Dockerfile!) -> auto-detect runtime & deploy succeeds
+		const folderCreate = await panel.app.inject({
+			method: 'POST',
+			url: `/api/v1/projects/${proj.id}/services`,
+			headers: ownerHeaders,
+			payload: { name: 'upload-test', kind: 'folder', deployNow: false },
+		});
+		expect(folderCreate.statusCode).toBe(201);
+		const { service: folderSvc } = folderCreate.json() as { service: { id: string; kind: string } };
+		expect(folderSvc.kind).toBe('folder');
+
+		const writeFolderMain = await panel.app.inject({
+			method: 'PUT',
+			url: '/api/v1/files/write',
+			headers: ownerHeaders,
+			payload: { rootId: `service:${folderSvc.id}`, path: 'main.js', content: "console.log('hello world');\n" },
+		});
+		expect(writeFolderMain.statusCode).toBe(200);
+
+		const folderDepRes = await panel.app.inject({
+			method: 'POST',
+			url: `/api/v1/services/${folderSvc.id}/deploy`,
+			headers: ownerHeaders,
+		});
+		expect(folderDepRes.statusCode).toBe(202);
+		const { deployment: folderDep } = folderDepRes.json() as { deployment: { id: string } };
+		for (let i = 0; i < 40; i += 1) {
+			const rec = panel.gitEngine.getDeployment(folderDep.id);
+			if (rec && (rec.status === 'running' || rec.status === 'failed')) break;
+			await new Promise((r) => setTimeout(r, 30));
+		}
+		expect(panel.gitEngine.getDeployment(folderDep.id)?.status).toBe('running');
+		const folderLogs = panel.gitEngine.readDeploymentLogs(folderDep.id);
+		expect(folderLogs.some((l) => l.line.includes('auto-detected Node.js') && l.line.includes('main.js'))).toBe(true);
 
 		// Phase 2: PATCH service ports/volumes/restartPolicy -> sets configDirtySince; redeploy clears it
 		const patchRes = await panel.app.inject({

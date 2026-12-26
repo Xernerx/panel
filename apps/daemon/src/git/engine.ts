@@ -11,6 +11,7 @@ import {
 	type CreateProjectServiceInput,
 	type DeploymentRecord,
 	type DeploymentTrigger,
+	type DetectedRuntimeInfo,
 	type PanelProject,
 	type ProjectService,
 	type ServiceDomain,
@@ -21,6 +22,7 @@ import {
 import type { DockerAdapter } from '../docker/adapter.js';
 import type { EnvVaultService } from '../env/service.js';
 import type { EncryptedBlob, PanelVault } from '../store/vault.js';
+import { detectServiceRuntime, synthesizeRuntimeDockerfile } from './runtime-detector.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -65,6 +67,7 @@ export class GitDeployEngine {
 	private readonly activeDeployments = new Set<string>();
 	private readonly dryRunDocker: boolean;
 	private cloudflareHooks?: ServiceCloudflareHooks;
+	private defaultGitCredentialsProvider?: () => { token?: string; username?: string };
 
 	constructor(vault: PanelVault, envService: EnvVaultService, docker: DockerAdapter, options?: { dryRunDocker?: boolean }) {
 		this.vault = vault;
@@ -78,6 +81,10 @@ export class GitDeployEngine {
 		this.cloudflareHooks = hooks;
 	}
 
+	public setDefaultGitCredentialsProvider(provider: () => { token?: string; username?: string }): void {
+		this.defaultGitCredentialsProvider = provider;
+	}
+
 	public getServiceDir(projectId: string, serviceId: string): string {
 		return path.join(this.vault.dataDir, 'projects', projectId, 'services', serviceId, 'repo');
 	}
@@ -86,9 +93,16 @@ export class GitDeployEngine {
 		return path.join(this.vault.dataDir, 'projects', projectId, 'services', serviceId, 'inline');
 	}
 
+	public getServiceFolderDir(projectId: string, serviceId: string): string {
+		return path.join(this.vault.dataDir, 'projects', projectId, 'services', serviceId, 'workspace');
+	}
+
 	public getServiceWorkspaceDir(projectId: string, serviceId: string, kind: ServiceKind): string {
 		if (kind === 'dockerfile' || kind === 'compose') {
 			return this.getServiceInlineDir(projectId, serviceId);
+		}
+		if (kind === 'folder') {
+			return this.getServiceFolderDir(projectId, serviceId);
 		}
 		return this.getServiceDir(projectId, serviceId);
 	}
@@ -233,8 +247,11 @@ export class GitDeployEngine {
 		const resolvedProject = project ?? this.readProjectsRaw().find((p) => p.id === raw.projectId);
 		return {
 			...rest,
+			runtimeEngine: raw.runtimeEngine ?? 'auto',
+			packageManager: raw.packageManager ?? 'auto',
 			networkName: resolvedProject?.networkName ?? projectNetworkName('default'),
 			hasGitToken: Boolean(encryptedGitToken),
+			githubCommitStatus: raw.githubCommitStatus ?? false,
 			configDirtySince: raw.configDirtySince ?? null,
 			envCount: this.envService.countForProject(raw.id),
 			domains: this.cloudflareHooks ? this.cloudflareHooks.listDomains(raw.id) : [],
@@ -396,9 +413,16 @@ export class GitDeployEngine {
 			branch: input.branch || 'main',
 			rootDir: input.rootDir || '.',
 			buildMode: input.buildMode || 'auto',
+			runtimeEngine: input.runtimeEngine || 'auto',
+			runtimeVersion: input.runtimeVersion || undefined,
+			packageManager: input.packageManager || 'auto',
+			installCommand: input.installCommand || undefined,
+			buildCommand: input.buildCommand || undefined,
+			startCommand: input.startCommand || undefined,
 			composeFile: input.composeFile,
 			dockerfilePath: input.dockerfilePath,
 			encryptedGitToken: input.gitToken ? this.vault.encrypt(input.gitToken) : undefined,
+			githubCommitStatus: input.githubCommitStatus ?? false,
 			webhookSecret: input.kind === 'git' ? crypto.randomBytes(24).toString('hex') : undefined,
 			autoDeployWebhook: input.autoDeployWebhook ?? true,
 			image: input.kind === 'image' ? input.image : undefined,
@@ -449,10 +473,17 @@ export class GitDeployEngine {
 		const current = list[idx]!;
 		const now = new Date().toISOString();
 		const runtimeConfigChanged =
+			(input.kind !== undefined && input.kind !== current.kind) ||
 			input.repoUrl !== undefined ||
 			input.branch !== undefined ||
 			input.rootDir !== undefined ||
 			input.buildMode !== undefined ||
+			input.runtimeEngine !== undefined ||
+			input.runtimeVersion !== undefined ||
+			input.packageManager !== undefined ||
+			input.installCommand !== undefined ||
+			input.buildCommand !== undefined ||
+			input.startCommand !== undefined ||
 			input.composeFile !== undefined ||
 			input.dockerfilePath !== undefined ||
 			input.image !== undefined ||
@@ -464,13 +495,22 @@ export class GitDeployEngine {
 			input.restartPolicy !== undefined ||
 			input.gitToken !== undefined;
 
+		const nextKind = input.kind ?? current.kind;
+		const nextRepoUrl = input.repoUrl ?? current.repoUrl;
 		const next: StoredService = {
 			...current,
 			name: input.name ?? current.name,
-			repoUrl: input.repoUrl ?? current.repoUrl,
+			kind: nextKind,
+			repoUrl: nextRepoUrl,
 			branch: input.branch ?? current.branch,
 			rootDir: input.rootDir ?? current.rootDir,
 			buildMode: input.buildMode ?? current.buildMode,
+			runtimeEngine: input.runtimeEngine ?? current.runtimeEngine ?? 'auto',
+			runtimeVersion: input.runtimeVersion === null ? undefined : input.runtimeVersion !== undefined ? input.runtimeVersion || undefined : current.runtimeVersion,
+			packageManager: input.packageManager ?? current.packageManager ?? 'auto',
+			installCommand: input.installCommand === null ? undefined : input.installCommand !== undefined ? input.installCommand || undefined : current.installCommand,
+			buildCommand: input.buildCommand === null ? undefined : input.buildCommand !== undefined ? input.buildCommand || undefined : current.buildCommand,
+			startCommand: input.startCommand === null ? undefined : input.startCommand !== undefined ? input.startCommand || undefined : current.startCommand,
 			composeFile: input.composeFile === null ? undefined : (input.composeFile ?? current.composeFile),
 			dockerfilePath: input.dockerfilePath === null ? undefined : (input.dockerfilePath ?? current.dockerfilePath),
 			image: input.image ?? current.image,
@@ -480,11 +520,24 @@ export class GitDeployEngine {
 			ports: input.ports ?? current.ports,
 			volumes: input.volumes ?? current.volumes,
 			restartPolicy: input.restartPolicy ?? current.restartPolicy,
+			githubCommitStatus: input.githubCommitStatus ?? current.githubCommitStatus ?? false,
+			webhookSecret: nextKind === 'git' ? (current.webhookSecret || crypto.randomBytes(24).toString('hex')) : current.webhookSecret,
 			autoDeployWebhook: input.autoDeployWebhook ?? current.autoDeployWebhook,
 			encryptedGitToken: input.gitToken === null ? undefined : input.gitToken ? this.vault.encrypt(input.gitToken) : current.encryptedGitToken,
 			configDirtySince: runtimeConfigChanged ? now : (current.configDirtySince ?? null),
 			updatedAt: now,
 		};
+
+		if (nextKind === 'git' && input.repoUrl && current.repoUrl && input.repoUrl !== current.repoUrl) {
+			try {
+				fs.rmSync(this.getServiceDir(next.projectId, next.id), { recursive: true, force: true });
+			} catch {
+				// ignore cleanup errors
+			}
+		}
+		if (nextKind === 'folder') {
+			fs.mkdirSync(this.getServiceFolderDir(next.projectId, next.id), { recursive: true });
+		}
 
 		if (next.kind === 'dockerfile' && input.inlineDockerfile !== undefined) {
 			const inlineDir = this.getServiceInlineDir(next.projectId, next.id);
@@ -764,22 +817,78 @@ export class GitDeployEngine {
 		});
 	}
 
+	private resolveSafeWorkDir(baseDir: string, rootDir?: string): string {
+		const trimmed = (rootDir || '.').trim().replace(/^\/+/, '') || '.';
+		const workDir = path.resolve(baseDir, trimmed);
+		if (!workDir.startsWith(baseDir)) {
+			throw new Error('Invalid rootDir: escapes workspace directory');
+		}
+		return workDir;
+	}
+
+	private async postGitHubCommitStatus(
+		service: StoredService,
+		fullSha: string | undefined,
+		state: 'pending' | 'success' | 'failure',
+		description: string,
+		deploymentId: string
+	): Promise<void> {
+		if (!service.githubCommitStatus || !fullSha || !service.repoUrl) return;
+		const m = service.repoUrl.match(/github\.com[:/]([^/]+)\/([^/.]+?)(?:\.git)?\/?$/i);
+		if (!m) return;
+		const serviceToken = service.encryptedGitToken ? this.vault.decrypt(service.encryptedGitToken) : undefined;
+		const token = serviceToken || this.defaultGitCredentialsProvider?.().token;
+		if (!token) return;
+		try {
+			const res = await fetch(`https://api.github.com/repos/${m[1]}/${m[2]}/statuses/${fullSha}`, {
+				method: 'POST',
+				headers: {
+					Authorization: `Bearer ${token}`,
+					Accept: 'application/vnd.github+json',
+					'Content-Type': 'application/json',
+					'User-Agent': 'Xernerx-Panel',
+				},
+				body: JSON.stringify({
+					state,
+					context: `xernerx-panel/${service.slug}`,
+					description: description.slice(0, 140),
+				}),
+			});
+			if (!res.ok) {
+				this.appendLog(deploymentId, 'system', `GitHub commit status (${state}) skipped: HTTP ${res.status}`);
+			}
+		} catch {
+			// non-fatal
+		}
+	}
+
 	private async syncGitRepository(
 		project: StoredProject,
 		service: StoredService,
 		deploymentId: string
-	): Promise<{ commitSha?: string; commitMessage?: string; commitAuthor?: string }> {
+	): Promise<{ commitSha?: string; fullCommitSha?: string; commitMessage?: string; commitAuthor?: string }> {
 		if (!service.repoUrl) throw new Error('Missing Git repository URL');
 		const repoDir = this.getServiceDir(project.id, service.id);
 		fs.mkdirSync(path.dirname(repoDir), { recursive: true });
+		const cleanBranch = (service.branch || 'main').trim().replace(/^refs\/heads\//i, '') || 'main';
 
-		const gitToken = service.encryptedGitToken ? this.vault.decrypt(service.encryptedGitToken) : undefined;
-		const redactTokens = gitToken ? [gitToken] : [];
+		const serviceToken = service.encryptedGitToken ? this.vault.decrypt(service.encryptedGitToken) : undefined;
+		const fallbackCreds = !serviceToken ? this.defaultGitCredentialsProvider?.() : undefined;
+		const gitToken = serviceToken || fallbackCreds?.token;
+		const gitUsername = (!serviceToken && fallbackCreds?.username?.trim()) || 'x-access-token';
+		const redactTokens: string[] = [];
+		if (gitToken) redactTokens.push(gitToken);
 
 		const authHeaderArgs: string[] = [];
 		if (gitToken && /^https?:\/\//i.test(service.repoUrl)) {
-			const b64 = Buffer.from(`x-access-token:${gitToken}`, 'utf8').toString('base64');
+			const b64 = Buffer.from(`${gitUsername}:${gitToken}`, 'utf8').toString('base64');
+			redactTokens.push(b64);
 			authHeaderArgs.push('-c', `http.extraHeader=AUTHORIZATION: Basic ${b64}`);
+			this.appendLog(
+				deploymentId,
+				'system',
+				serviceToken ? 'Authenticating with service-specific Git token.' : 'Authenticating with server default Git PAT.'
+			);
 		}
 
 		const gitEnv: NodeJS.ProcessEnv = {
@@ -792,16 +901,16 @@ export class GitDeployEngine {
 			if (fs.existsSync(repoDir)) {
 				fs.rmSync(repoDir, { recursive: true, force: true });
 			}
-			this.appendLog(deploymentId, 'system', `Cloning ${service.repoUrl} (branch: ${service.branch})...`);
-			await this.runCommandStream(deploymentId, 'git', [...authHeaderArgs, 'clone', '--depth', '1', '--branch', service.branch, service.repoUrl, repoDir], {
+			this.appendLog(deploymentId, 'system', `Cloning ${service.repoUrl} (branch: ${cleanBranch})...`);
+			await this.runCommandStream(deploymentId, 'git', [...authHeaderArgs, 'clone', '--depth', '1', '--branch', cleanBranch, service.repoUrl, repoDir], {
 				cwd: path.dirname(repoDir),
 				env: gitEnv,
 				redactTokens,
 			});
 		} else {
-			this.appendLog(deploymentId, 'system', `Fetching latest changes from branch "${service.branch}"...`);
-			await this.runCommandStream(deploymentId, 'git', [...authHeaderArgs, 'fetch', '--depth', '1', 'origin', service.branch], { cwd: repoDir, env: gitEnv, redactTokens });
-			await this.runCommandStream(deploymentId, 'git', ['checkout', '-B', service.branch, 'FETCH_HEAD'], {
+			this.appendLog(deploymentId, 'system', `Fetching latest changes from branch "${cleanBranch}"...`);
+			await this.runCommandStream(deploymentId, 'git', [...authHeaderArgs, 'fetch', '--depth', '1', 'origin', cleanBranch], { cwd: repoDir, env: gitEnv, redactTokens });
+			await this.runCommandStream(deploymentId, 'git', ['checkout', '-B', cleanBranch, 'FETCH_HEAD'], {
 				cwd: repoDir,
 				env: gitEnv,
 				redactTokens,
@@ -816,8 +925,10 @@ export class GitDeployEngine {
 		try {
 			const { stdout } = await execFileAsync('git', ['log', '-1', '--pretty=format:%H%n%s%n%an'], { cwd: repoDir, timeout: 5000 });
 			const [sha, msg, author] = stdout.split('\n');
+			const fullSha = sha?.trim();
 			return {
-				commitSha: sha?.trim().slice(0, 12),
+				commitSha: fullSha?.slice(0, 12),
+				fullCommitSha: fullSha,
 				commitMessage: msg?.trim(),
 				commitAuthor: author?.trim(),
 			};
@@ -826,7 +937,19 @@ export class GitDeployEngine {
 		}
 	}
 
-	private detectBuildStrategy(service: StoredService, workDir: string): { mode: 'compose' | 'dockerfile'; filePath: string } {
+	public inspectServiceRuntime(serviceId: string): DetectedRuntimeInfo | null {
+		const raw = this.readServicesRaw().find((s) => s.id === serviceId);
+		if (!raw || (raw.kind !== 'git' && raw.kind !== 'folder')) return null;
+		const baseDir = raw.kind === 'folder' ? this.getServiceFolderDir(raw.projectId, raw.id) : this.getServiceDir(raw.projectId, raw.id);
+		try {
+			const workDir = this.resolveSafeWorkDir(baseDir, raw.rootDir);
+			return detectServiceRuntime(workDir, raw);
+		} catch {
+			return null;
+		}
+	}
+
+	private detectBuildStrategy(service: StoredService, workDir: string, metaDir?: string): { mode: 'compose' | 'dockerfile'; filePath: string; autoSummary?: string } {
 		const composeCandidates = service.composeFile ? [service.composeFile] : ['compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'];
 		const dockerfileCandidates = service.dockerfilePath ? [service.dockerfilePath] : ['Dockerfile', 'dockerfile'];
 
@@ -848,11 +971,19 @@ export class GitDeployEngine {
 		const dockerMatch = dockerfileCandidates.find((f) => fs.existsSync(path.join(workDir, f)));
 		if (dockerMatch) return { mode: 'dockerfile', filePath: path.join(workDir, dockerMatch) };
 
-		throw new Error('Auto-detect failed: no docker-compose.yml / compose.yml or Dockerfile found in service directory.');
+		if (metaDir) {
+			const synthesized = synthesizeRuntimeDockerfile(workDir, metaDir, service);
+			if (synthesized) {
+				return { mode: 'dockerfile', filePath: synthesized.filePath, autoSummary: synthesized.summary };
+			}
+		}
+
+		throw new Error('Auto-detect failed: no Dockerfile, compose.yml, or recognized entrypoint (package.json, main.js, main.py, index.html) found.');
 	}
 
 	private async executeDeployment(project: StoredProject, service: StoredService, record: DeploymentRecord): Promise<void> {
 		const startedMs = Date.now();
+		let fullCommitSha: string | undefined;
 		try {
 			// Step 1: Ensure the project's shared Docker bridge network exists
 			await this.docker.ensureNetwork(project.networkName, {
@@ -1049,6 +1180,116 @@ export class GitDeployEngine {
 						}
 					}
 				}
+			} else if (service.kind === 'folder') {
+				const folderDir = this.getServiceFolderDir(project.id, service.id);
+				fs.mkdirSync(folderDir, { recursive: true });
+				const workDir = this.resolveSafeWorkDir(folderDir, service.rootDir);
+
+				const metaDir = this.getServiceMetaDir(project.id, service.id);
+				let strategy: { mode: 'compose' | 'dockerfile'; filePath: string; autoSummary?: string };
+				try {
+					strategy = this.detectBuildStrategy(service, workDir, metaDir);
+				} catch (err) {
+					throw new Error(
+						err instanceof Error
+							? err.message
+							: 'Workspace folder is empty — upload your app files (e.g. main.js, package.json, index.html, main.py, or Dockerfile) in the Files tab first.'
+					);
+				}
+
+				record.detectedMode = strategy.mode;
+				record.status = 'building';
+				this.updateDeploymentRecord(record);
+				this.updateServiceDeploymentState(service.id, { lastDeploymentId: record.id, lastDeploymentStatus: 'building' });
+
+				const envFilePath = path.join(metaDir, '.panel.env');
+				const envContent = `${this.envService.exportDotEnv(service.id, 'all')}\nXERNERX_PROJECT_NETWORK=${project.networkName}\n`;
+				fs.writeFileSync(envFilePath, envContent, { encoding: 'utf8', mode: 0o600 });
+
+				if (strategy.autoSummary) {
+					this.appendLog(record.id, 'system', `No Dockerfile found — auto-detected ${strategy.autoSummary}.`);
+				} else {
+					this.appendLog(record.id, 'system', `Building from workspace folder (${strategy.mode}: ${path.basename(strategy.filePath)})`);
+				}
+				this.appendLog(record.id, 'system', `Injected ${Object.keys(runtimeEnv).length} runtime and ${Object.keys(buildEnv).length} build environment variable(s).`);
+
+				if (this.dryRunDocker) {
+					this.appendLog(record.id, 'system', '[dry-run] Skipping real Docker build/up and registering container via adapter.');
+					const existingContainers = await this.docker.listContainers(true);
+					for (const c of existingContainers) {
+						if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
+							await this.docker.removeContainer(c.id, true);
+						}
+					}
+					const created = await this.docker.createAndStartContainer({
+						name: service.containerName,
+						image: `xernerx-panel/${project.slug}-${service.slug}:folder`,
+						command: service.command,
+						env: runtimeEnv,
+						ports: service.ports,
+						volumes: service.volumes,
+						restartPolicy: service.restartPolicy,
+						networkName: project.networkName,
+						networkAliases: [service.networkAlias],
+						labels: commonLabels,
+					});
+					deployedContainerIds.push(created.id);
+				} else if (strategy.mode === 'compose') {
+					const composeProjectName = service.containerName;
+					const composeArgs = ['compose', '-p', composeProjectName, '-f', strategy.filePath, '--env-file', envFilePath, 'up', '-d', '--build', '--remove-orphans'];
+					this.appendLog(record.id, 'system', `Running docker ${composeArgs.join(' ')}`);
+					record.status = 'deploying';
+					this.updateDeploymentRecord(record);
+					await this.runCommandStream(record.id, 'docker', composeArgs, { cwd: workDir });
+
+					const composeContainers = (await this.docker.listContainers(true)).filter((c) => c.labels['com.docker.compose.project'] === composeProjectName);
+					for (const c of composeContainers) {
+						const composeSvcName = c.labels['com.docker.compose.service'];
+						const aliases = [service.networkAlias, ...(composeSvcName ? [composeSvcName] : [])];
+						await this.docker.connectContainerToNetwork(project.networkName, c.id, aliases);
+						deployedContainerIds.push(c.id);
+						this.appendLog(record.id, 'system', `Attached compose container ${c.name} to shared network ${project.networkName}.`);
+					}
+				} else {
+					const imageTag = `xernerx-panel/${project.slug}-${service.slug}:folder`;
+					const buildArgs: string[] = ['build', '-f', strategy.filePath, '-t', imageTag];
+					for (const [k, v] of Object.entries(buildEnv)) {
+						buildArgs.push('--build-arg', `${k}=${v}`);
+					}
+					buildArgs.push(workDir);
+
+					this.appendLog(record.id, 'system', `Building image ${imageTag}...`);
+					await this.runCommandStream(record.id, 'docker', buildArgs, {
+						cwd: workDir,
+						redactTokens: Object.values(buildEnv).filter((v) => v.length > 6),
+					});
+
+					record.status = 'deploying';
+					this.updateDeploymentRecord(record);
+
+					const existingContainers = await this.docker.listContainers(true);
+					for (const c of existingContainers) {
+						if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
+							this.appendLog(record.id, 'system', `Replacing previous container ${c.name} (${c.shortId})...`);
+							await this.docker.removeContainer(c.id, true);
+						}
+					}
+
+					const created = await this.docker.createAndStartContainer({
+						name: service.containerName,
+						image: imageTag,
+						command: service.command,
+						env: runtimeEnv,
+						ports: service.ports,
+						volumes: service.volumes,
+						restartPolicy: service.restartPolicy,
+						networkName: project.networkName,
+						networkAliases: [service.networkAlias],
+						labels: commonLabels,
+					});
+					deployedContainerIds.push(created.id);
+					this.appendLog(record.id, 'system', `Container ${service.containerName} started (${created.id.slice(0, 12)}) on network ${project.networkName}.`);
+				}
 			} else {
 				// Git Repository service
 				record.status = 'cloning';
@@ -1057,16 +1298,16 @@ export class GitDeployEngine {
 
 				const commit = await this.syncGitRepository(project, service, record.id);
 				record.commitSha = commit.commitSha;
+				fullCommitSha = commit.fullCommitSha;
 				record.commitMessage = commit.commitMessage;
 				record.commitAuthor = commit.commitAuthor;
+				await this.postGitHubCommitStatus(service, fullCommitSha, 'pending', `Deploying ${service.name} on Xernerx Panel...`, record.id);
 
 				const repoDir = this.getServiceDir(project.id, service.id);
-				const workDir = path.resolve(repoDir, service.rootDir || '.');
-				if (!workDir.startsWith(repoDir)) {
-					throw new Error('Invalid rootDir: escapes repository directory');
-				}
+				const workDir = this.resolveSafeWorkDir(repoDir, service.rootDir);
 
-				const strategy = this.detectBuildStrategy(service, workDir);
+				const metaDir = this.getServiceMetaDir(project.id, service.id);
+				const strategy = this.detectBuildStrategy(service, workDir, metaDir);
 				record.detectedMode = strategy.mode;
 				record.status = 'building';
 				this.updateDeploymentRecord(record);
@@ -1077,12 +1318,15 @@ export class GitDeployEngine {
 				});
 
 				// Write isolated `.env` file for this service deployment
-				const metaDir = this.getServiceMetaDir(project.id, service.id);
 				const envFilePath = path.join(metaDir, '.panel.env');
 				const envContent = `${this.envService.exportDotEnv(service.id, 'all')}\nXERNERX_PROJECT_NETWORK=${project.networkName}\n`;
 				fs.writeFileSync(envFilePath, envContent, { encoding: 'utf8', mode: 0o600 });
 
-				this.appendLog(record.id, 'system', `Detected build mode: ${strategy.mode} (${path.basename(strategy.filePath)})`);
+				if (strategy.autoSummary) {
+					this.appendLog(record.id, 'system', `No Dockerfile found — auto-detected ${strategy.autoSummary}.`);
+				} else {
+					this.appendLog(record.id, 'system', `Detected build mode: ${strategy.mode} (${path.basename(strategy.filePath)})`);
+				}
 				this.appendLog(record.id, 'system', `Injected ${Object.keys(runtimeEnv).length} runtime and ${Object.keys(buildEnv).length} build environment variable(s).`);
 
 				if (this.dryRunDocker) {
@@ -1175,6 +1419,7 @@ export class GitDeployEngine {
 				configDirtySince: null,
 			});
 			this.appendLog(record.id, 'system', `Deployment succeeded in ${(record.durationMs / 1000).toFixed(1)}s.`);
+			await this.postGitHubCommitStatus(service, fullCommitSha, 'success', `Deployed in ${(record.durationMs / 1000).toFixed(1)}s`, record.id);
 		} catch (err) {
 			record.status = 'failed';
 			record.error = err instanceof Error ? err.message : String(err);
@@ -1186,6 +1431,7 @@ export class GitDeployEngine {
 				lastDeploymentStatus: 'failed',
 			});
 			this.appendLog(record.id, 'stderr', `Deployment failed: ${record.error}`);
+			await this.postGitHubCommitStatus(service, fullCommitSha, 'failure', `Deployment failed: ${record.error}`, record.id);
 		} finally {
 			this.activeDeployments.delete(record.id);
 			this.logBus.emit('done', record);

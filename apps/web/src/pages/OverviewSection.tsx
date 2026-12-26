@@ -510,7 +510,13 @@ export function OverviewSection({
 			</div>
 
 			{/* Direct Projects -> Services Page */}
-			<ProjectsSection canOpenServerSettings={canOpenSettings} onOpenServerSettings={onOpenSettings} notify={notify} onSelectedServiceChange={setSelectedService} />
+			<ProjectsSection
+				canOpenServerSettings={canOpenSettings}
+				onOpenServerSettings={onOpenSettings}
+				hasDefaultGitToken={Boolean(sysInfo?.settings?.hasDefaultGitToken)}
+				notify={notify}
+				onSelectedServiceChange={setSelectedService}
+			/>
 		</div>
 	);
 }

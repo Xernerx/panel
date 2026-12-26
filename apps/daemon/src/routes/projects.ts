@@ -119,7 +119,8 @@ export async function registerProjectRoutes(
 		if (project && !gitEngine.canUserAccessProject(user, project)) return reply.code(403).send({ error: 'No access to this project' });
 		const deployments = gitEngine.listDeployments({ serviceId });
 		const containers = await gitEngine.getServiceContainers(serviceId);
-		return { service, project, deployments, containers };
+		const detectedRuntime = gitEngine.inspectServiceRuntime(serviceId);
+		return { service, project, deployments, containers, detectedRuntime };
 	});
 
 	app.get('/api/v1/services/:serviceId/metrics', async (req, reply) => {

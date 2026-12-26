@@ -2,9 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Box, Play, RefreshCw, RotateCw, Search, Square, Terminal, Trash2, X } from 'lucide-react';
 import type { ContainerSummary } from '@xernerx/panel-shared';
 import { LiveLogViewer } from '../components/LiveLogViewer';
+import { useDialog } from '../components/suite/DialogProvider';
 import { apiFetch } from '../lib/api';
 
 export function ContainersSection({ notify }: { notify: (type: 'ok' | 'err', text: string) => void }) {
+	const dialog = useDialog();
 	const [containers, setContainers] = useState<ContainerSummary[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [query, setQuery] = useState('');
@@ -34,7 +36,14 @@ export function ContainersSection({ notify }: { notify: (type: 'ok' | 'err', tex
 	}, [containers, query]);
 
 	const runAction = async (c: ContainerSummary, action: 'start' | 'stop' | 'restart' | 'remove') => {
-		if (action === 'remove' && !window.confirm(`Remove container "${c.name}"?`)) return;
+		if (action === 'remove') {
+			const ok = await dialog.confirm({
+				title: 'Remove Container',
+				message: `Force remove container "${c.name}"?`,
+				confirmLabel: 'Remove',
+			});
+			if (!ok) return;
+		}
 		setBusyId(c.id);
 		try {
 			if (action === 'remove') {
@@ -82,7 +91,7 @@ export function ContainersSection({ notify }: { notify: (type: 'ok' | 'err', tex
 							<X className="h-3.5 w-3.5" /> Close Logs
 						</button>
 					</div>
-					<LiveLogViewer wsPath={`/ws/containers/${logsContainer.id}/logs?tail=200`} title={logsContainer.name} />
+					<LiveLogViewer wsPath={`/ws/containers/${logsContainer.id}/logs?tail=200`} title={logsContainer.name} scope="PROCESS" subtitle={logsContainer.shortId} />
 				</div>
 			)}
 

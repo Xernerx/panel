@@ -3,7 +3,8 @@
 import React, { useEffect, useState } from 'react';
 import { Cloud, FolderKanban, Plus, Shield, ShieldCheck, Trash2, UserCheck, Users } from 'lucide-react';
 import { getDefaultPermissionsForRole, type PanelPermissionKey, type PanelPermissions, type PanelRole, type PanelUser, type PulseAccessEntry } from '@xernerx/panel-shared';
-import { Badge, Button, Input, Modal, Toggle } from '../components/suite/primitives';
+import { useDialog } from '../components/suite/DialogProvider';
+import { Badge, Button, Input, Modal, Toggle } from '@xernerx/react-ui';
 import { apiFetch } from '../lib/api';
 import { postMessageToPulseParent } from '../lib/embed';
 
@@ -18,6 +19,7 @@ const PERMISSION_LABELS: Array<{ key: PanelPermissionKey; label: string; desc: s
 ];
 
 export function UsersSection({ currentUser, notify }: { currentUser: PanelUser; notify: (type: 'ok' | 'err', text: string) => void }) {
+	const dialog = useDialog();
 	const [users, setUsers] = useState<PanelUser[]>([]);
 	const [userProjects, setUserProjects] = useState<Record<string, Array<{ id: string; name: string }>>>({});
 	const [pulseAccess, setPulseAccess] = useState<PulseAccessEntry[]>([]);
@@ -92,7 +94,12 @@ export function UsersSection({ currentUser, notify }: { currentUser: PanelUser; 
 	};
 
 	const handleRemovePulseAccess = async (targetUsername: string) => {
-		if (!window.confirm(`Revoke all access for @${targetUsername} on this server?`)) return;
+		const ok = await dialog.confirm({
+			title: 'Revoke Access',
+			message: `Revoke all access for @${targetUsername} on this server?`,
+			confirmLabel: 'Revoke',
+		});
+		if (!ok) return;
 		setUpdatingPulse(targetUsername);
 		try {
 			const res = await apiFetch<{ pulseAccess: PulseAccessEntry[]; sharedPulseUsernames: string[] }>(`/api/v1/users/pulse-access/${encodeURIComponent(targetUsername)}`, {
@@ -178,7 +185,12 @@ export function UsersSection({ currentUser, notify }: { currentUser: PanelUser; 
 	};
 
 	const handleDeleteLocal = async (u: PanelUser) => {
-		if (!window.confirm(`Delete local user "${u.username}"?`)) return;
+		const ok = await dialog.confirm({
+			title: 'Delete Local User',
+			message: `Delete local user "${u.username}"?`,
+			confirmLabel: 'Delete',
+		});
+		if (!ok) return;
 		try {
 			await apiFetch(`/api/v1/users/${u.id}`, { method: 'DELETE' });
 			await load();
@@ -190,160 +202,205 @@ export function UsersSection({ currentUser, notify }: { currentUser: PanelUser; 
 
 	const roleBadgeVariant = (r: PanelRole) => (r === 'owner' ? 'accent' : r === 'admin' ? 'green' : r === 'operator' ? 'orange' : 'muted');
 
+	const totalCount = users.length + pulseAccess.length;
+
 	return (
-		<div className="max-w-3xl space-y-5">
+		<div className="space-y-5">
 			{/* Top bar: grant Pulse admin + optional local user creation */}
 			<div className="flex flex-wrap items-center justify-between gap-3">
-				<form onSubmit={handleAddPulseAdmin} className="flex flex-1 min-w-[240px] max-w-md items-center gap-2">
+				<form onSubmit={handleAddPulseAdmin} className="flex flex-1 min-w-[260px] max-w-lg items-center gap-2">
 					<Input
 						value={newPulseAdmin}
 						onChange={(e) => setNewPulseAdmin(e.target.value)}
 						placeholder="Grant Pulse username full server admin..."
-						className="h-9 text-xs"
+						className="h-9 flex-1 text-xs"
 					/>
-					<Button type="submit" size="sm" disabled={!newPulseAdmin.trim()}>
+					<Button type="submit" size="sm" disabled={!newPulseAdmin.trim()} className="shrink-0 whitespace-nowrap">
 						<Plus className="h-3.5 w-3.5" /> Add Admin
 					</Button>
 				</form>
 				{currentUser.authType === 'local' && (
-					<Button size="sm" variant="secondary" onClick={() => setShowAddLocal(true)}>
+					<Button size="sm" variant="secondary" onClick={() => setShowAddLocal(true)} className="shrink-0 whitespace-nowrap">
 						<Plus className="h-3.5 w-3.5" /> Add Local User
 					</Button>
 				)}
 			</div>
 
-			<div className="divide-y divide-(--border)/10">
-				{loading ? (
-					<div className="py-10 text-center text-xs text-(--text-muted)">Loading users...</div>
-				) : (
-					<>
-						{/* Enrolled Owner & Local Users */}
-						{users.map((u) => {
-							const isFullServer = u.role === 'owner' || u.role === 'admin';
-							const visibleProjects = userProjects[u.id] ?? [];
-							return (
-								<div key={u.id} className="flex flex-wrap items-center justify-between gap-3 py-3.5 px-2 -mx-2 rounded-2xl transition hover:bg-(--foreground)/30">
-									<div className="min-w-0 flex-1 space-y-1">
-										<div className="flex flex-wrap items-center gap-2">
-											<span className="text-sm font-bold text-(--text)">{u.displayName || u.username}</span>
-											<span className="font-mono text-xs text-(--text-muted)">@{u.username}</span>
-											<Badge variant={roleBadgeVariant(u.role)}>{u.role}</Badge>
-											<Badge variant="muted">
-												{u.authType === 'pulse' ? <Cloud className="h-3 w-3" /> : <Shield className="h-3 w-3" />}
-												{u.authType === 'pulse' ? 'Pulse' : 'Local'}
-											</Badge>
-											{u.id === currentUser.id && <Badge variant="green">You</Badge>}
-										</div>
-										<div className="flex flex-wrap items-center gap-1.5 text-xs text-(--text-muted)">
-											{isFullServer ? (
-												<span className="inline-flex items-center gap-1 text-(--accent)">
-													<ShieldCheck className="h-3.5 w-3.5" /> Entire server (all projects &amp; settings)
-												</span>
-											) : visibleProjects.length > 0 ? (
-												<>
-													<FolderKanban className="h-3.5 w-3.5 text-(--text-muted)" />
-													<span>Can see:</span>
-													{visibleProjects.map((p) => (
-														<span key={p.id} className="font-mono text-(--text)">
-															{p.name}
+			<div className="rounded-3xl border border-(--border)/12 bg-(--foreground)/65 shadow-sm backdrop-blur-md overflow-hidden">
+				<div tabIndex={0} role="region" aria-label="Server users and access" className="overflow-x-auto focus:outline-none">
+					<table className="w-full border-collapse text-left text-xs">
+						<thead className="sticky top-0 z-10 border-b border-(--border)/12 bg-(--foreground)/85 backdrop-blur-md">
+							<tr className="text-[11px] font-semibold uppercase tracking-wider text-(--text-muted)">
+								<th scope="col" className="py-3 pl-5 pr-3">
+									User
+								</th>
+								<th scope="col" className="px-3 py-3">
+									Source
+								</th>
+								<th scope="col" className="px-3 py-3">
+									Role
+								</th>
+								<th scope="col" className="px-3 py-3">
+									Access
+								</th>
+								<th scope="col" className="py-3 pl-3 pr-5 text-right">
+									Actions
+								</th>
+							</tr>
+						</thead>
+						<tbody className="divide-y divide-(--border)/10">
+							{loading ? (
+								<tr>
+									<td colSpan={5} className="py-10 text-center text-xs text-(--text-muted)">
+										Loading users...
+									</td>
+								</tr>
+							) : totalCount === 0 ? (
+								<tr>
+									<td colSpan={5} className="py-10 text-center text-xs text-(--text-muted)">
+										No users configured yet.
+									</td>
+								</tr>
+							) : (
+								<>
+									{/* Enrolled Owner & Local Users */}
+									{users.map((u) => {
+										const isFullServer = u.role === 'owner' || u.role === 'admin';
+										const visibleProjects = userProjects[u.id] ?? [];
+										return (
+											<tr key={u.id} className="transition hover:bg-(--foreground)/45">
+												<th scope="row" className="py-3.5 pl-5 pr-3 font-normal whitespace-nowrap">
+													<div className="flex items-center gap-2">
+														<span className="text-sm font-bold text-(--text)">{u.displayName || u.username}</span>
+														<span className="font-mono text-xs text-(--text-muted)">@{u.username}</span>
+														{u.id === currentUser.id && <Badge variant="green">You</Badge>}
+													</div>
+												</th>
+												<td className="px-3 py-3.5 whitespace-nowrap">
+													<Badge variant="muted">
+														{u.authType === 'pulse' ? <Cloud className="h-3 w-3" /> : <Shield className="h-3 w-3" />}
+														{u.authType === 'pulse' ? 'Pulse' : 'Local'}
+													</Badge>
+												</td>
+												<td className="px-3 py-3.5 whitespace-nowrap">
+													<Badge variant={roleBadgeVariant(u.role)}>{u.role}</Badge>
+												</td>
+												<td className="px-3 py-3.5">
+													{isFullServer ? (
+														<span className="inline-flex items-center gap-1.5 whitespace-nowrap text-(--accent)">
+															<ShieldCheck className="h-3.5 w-3.5 shrink-0" /> Entire server (all projects &amp; settings)
 														</span>
-													))}
-												</>
-											) : (
-												<span>No projects assigned</span>
-											)}
-										</div>
-									</div>
+													) : visibleProjects.length > 0 ? (
+														<div className="flex flex-wrap items-center gap-1.5">
+															<FolderKanban className="h-3.5 w-3.5 shrink-0 text-(--text-muted)" />
+															{visibleProjects.map((p) => (
+																<span
+																	key={p.id}
+																	className="rounded-md border border-(--border)/15 bg-(--background)/55 px-2 py-0.5 font-mono text-[11px] text-(--text)"
+																>
+																	{p.name}
+																</span>
+															))}
+														</div>
+													) : (
+														<span className="text-(--text-muted)">No projects assigned</span>
+													)}
+												</td>
+												<td className="py-3.5 pl-3 pr-5 text-right whitespace-nowrap">
+													{u.role !== 'owner' && u.authType === 'local' ? (
+														<div className="inline-flex items-center justify-end gap-1.5">
+															<button
+																type="button"
+																onClick={() => void handleToggleLocalAdmin(u, u.role !== 'admin')}
+																className={`cursor-pointer rounded-full border px-3 py-1 text-[11px] font-semibold transition ${
+																	u.role === 'admin'
+																		? 'border-[var(--accent-green)]/40 bg-[var(--accent-green)]/12 text-[var(--accent-green)]'
+																		: 'border-(--border)/15 text-(--text-muted) hover:border-(--accent)/40 hover:text-(--text)'
+																}`}
+															>
+																{u.role === 'admin' ? 'Admin: On' : 'Make Admin'}
+															</button>
+															<Button size="sm" variant="ghost" title="Edit permissions" onClick={() => setEditingUser({ ...u })}>
+																<UserCheck className="h-3.5 w-3.5" />
+															</Button>
+															{u.id !== currentUser.id && (
+																<Button size="sm" variant="ghost" title="Delete user" onClick={() => void handleDeleteLocal(u)}>
+																	<Trash2 className="h-3.5 w-3.5 text-[var(--accent-red)]" />
+																</Button>
+															)}
+														</div>
+													) : (
+														<span className="text-(--text-muted)/50">—</span>
+													)}
+												</td>
+											</tr>
+										);
+									})}
 
-									<div className="flex items-center gap-2">
-										{u.role !== 'owner' && u.authType === 'local' && (
-											<>
-												<button
-													type="button"
-													onClick={() => void handleToggleLocalAdmin(u, u.role !== 'admin')}
-													className={`cursor-pointer rounded-full border px-3 py-1 text-[11px] font-semibold transition ${
-														u.role === 'admin'
-															? 'border-[var(--accent-green)]/40 bg-[var(--accent-green)]/12 text-[var(--accent-green)]'
-															: 'border-(--border)/15 text-(--text-muted) hover:border-(--accent)/40 hover:text-(--text)'
-													}`}
-												>
-													{u.role === 'admin' ? 'Admin: On' : 'Make Admin'}
-												</button>
-												<Button size="sm" variant="ghost" onClick={() => setEditingUser({ ...u })}>
-													<UserCheck className="h-3.5 w-3.5" />
-												</Button>
-												{u.id !== currentUser.id && (
-													<Button size="sm" variant="ghost" onClick={() => void handleDeleteLocal(u)}>
-														<Trash2 className="h-3.5 w-3.5 text-[var(--accent-red)]" />
-													</Button>
-												)}
-											</>
-										)}
-									</div>
-								</div>
-							);
-						})}
-
-						{/* Pulse Users with Project or Admin Access (never locally fabricated accounts) */}
-						{pulseAccess.map((entry) => {
-							const busyItem = updatingPulse === entry.username;
-							return (
-								<div
-									key={`pulse:${entry.username}`}
-									className="flex flex-wrap items-center justify-between gap-3 py-3.5 px-2 -mx-2 rounded-2xl transition hover:bg-(--foreground)/30"
-								>
-									<div className="min-w-0 flex-1 space-y-1">
-										<div className="flex flex-wrap items-center gap-2">
-											<span className="text-sm font-bold text-(--text) font-mono">@{entry.username}</span>
-											<Badge variant={entry.isAdmin ? 'green' : 'muted'}>{entry.isAdmin ? 'admin' : 'project access'}</Badge>
-											<Badge variant="muted">
-												<Cloud className="h-3 w-3" /> Pulse
-											</Badge>
-										</div>
-										<div className="flex flex-wrap items-center gap-1.5 text-xs text-(--text-muted)">
-											{entry.isAdmin ? (
-												<span className="inline-flex items-center gap-1 text-(--accent)">
-													<ShieldCheck className="h-3.5 w-3.5" /> Entire server (all projects &amp; settings)
-												</span>
-											) : entry.projects.length > 0 ? (
-												<>
-													<FolderKanban className="h-3.5 w-3.5 text-(--text-muted)" />
-													<span>Can see:</span>
-													{entry.projects.map((p, i) => (
-														<span key={p.id} className="font-mono text-(--text)">
-															{p.name}
-															{i < entry.projects.length - 1 ? ',' : ''}
+									{/* Pulse Users with Project or Admin Access (never locally fabricated accounts) */}
+									{pulseAccess.map((entry) => {
+										const busyItem = updatingPulse === entry.username;
+										return (
+											<tr key={`pulse:${entry.username}`} className="transition hover:bg-(--foreground)/45">
+												<th scope="row" className="py-3.5 pl-5 pr-3 font-normal whitespace-nowrap">
+													<span className="font-mono text-sm font-bold text-(--text)">@{entry.username}</span>
+												</th>
+												<td className="px-3 py-3.5 whitespace-nowrap">
+													<Badge variant="muted">
+														<Cloud className="h-3 w-3" /> Pulse
+													</Badge>
+												</td>
+												<td className="px-3 py-3.5 whitespace-nowrap">
+													<Badge variant={entry.isAdmin ? 'green' : 'muted'}>{entry.isAdmin ? 'admin' : 'project access'}</Badge>
+												</td>
+												<td className="px-3 py-3.5">
+													{entry.isAdmin ? (
+														<span className="inline-flex items-center gap-1.5 whitespace-nowrap text-(--accent)">
+															<ShieldCheck className="h-3.5 w-3.5 shrink-0" /> Entire server (all projects &amp; settings)
 														</span>
-													))}
-												</>
-											) : (
-												<span>No projects assigned</span>
-											)}
-										</div>
-									</div>
-
-									<div className="flex items-center gap-2">
-										<button
-											type="button"
-											disabled={busyItem}
-											onClick={() => void handleTogglePulseAdmin(entry.username, !entry.isAdmin)}
-											className={`cursor-pointer rounded-full border px-3 py-1 text-[11px] font-semibold transition disabled:opacity-45 ${
-												entry.isAdmin
-													? 'border-[var(--accent-green)]/40 bg-[var(--accent-green)]/12 text-[var(--accent-green)]'
-													: 'border-(--border)/15 text-(--text-muted) hover:border-(--accent)/40 hover:text-(--text)'
-											}`}
-										>
-											{entry.isAdmin ? 'Admin: On' : 'Make Admin'}
-										</button>
-										<Button size="sm" variant="ghost" disabled={busyItem} title="Revoke access" onClick={() => void handleRemovePulseAccess(entry.username)}>
-											<Trash2 className="h-3.5 w-3.5 text-[var(--accent-red)]" />
-										</Button>
-									</div>
-								</div>
-							);
-						})}
-					</>
-				)}
+													) : entry.projects.length > 0 ? (
+														<div className="flex flex-wrap items-center gap-1.5">
+															<FolderKanban className="h-3.5 w-3.5 shrink-0 text-(--text-muted)" />
+															{entry.projects.map((p) => (
+																<span
+																	key={p.id}
+																	className="rounded-md border border-(--border)/15 bg-(--background)/55 px-2 py-0.5 font-mono text-[11px] text-(--text)"
+																>
+																	{p.name}
+																</span>
+															))}
+														</div>
+													) : (
+														<span className="text-(--text-muted)">No projects assigned</span>
+													)}
+												</td>
+												<td className="py-3.5 pl-3 pr-5 text-right whitespace-nowrap">
+													<div className="inline-flex items-center justify-end gap-1.5">
+														<button
+															type="button"
+															disabled={busyItem}
+															onClick={() => void handleTogglePulseAdmin(entry.username, !entry.isAdmin)}
+															className={`cursor-pointer rounded-full border px-3 py-1 text-[11px] font-semibold transition disabled:opacity-45 ${
+																entry.isAdmin
+																	? 'border-[var(--accent-green)]/40 bg-[var(--accent-green)]/12 text-[var(--accent-green)]'
+																	: 'border-(--border)/15 text-(--text-muted) hover:border-(--accent)/40 hover:text-(--text)'
+															}`}
+														>
+															{entry.isAdmin ? 'Admin: On' : 'Make Admin'}
+														</button>
+														<Button size="sm" variant="ghost" disabled={busyItem} title="Revoke access" onClick={() => void handleRemovePulseAccess(entry.username)}>
+															<Trash2 className="h-3.5 w-3.5 text-[var(--accent-red)]" />
+														</Button>
+													</div>
+												</td>
+											</tr>
+										);
+									})}
+								</>
+							)}
+						</tbody>
+					</table>
+				</div>
 			</div>
 
 			{/* Add Local User Modal */}
@@ -379,7 +436,7 @@ export function UsersSection({ currentUser, notify }: { currentUser: PanelUser; 
 							<Users className="h-3.5 w-3.5" /> Permissions
 						</div>
 						{PERMISSION_LABELS.map((p) => (
-							<Toggle key={p.key} checked={perms[p.key]} onChange={(next) => setPerms((prev) => ({ ...prev, [p.key]: next }))} label={p.label} description={p.desc} />
+							<Toggle key={p.key} checked={perms[p.key]} onCheckedChange={(next) => setPerms((prev) => ({ ...prev, [p.key]: next }))} label={p.label} description={p.desc} />
 						))}
 					</div>
 
@@ -417,7 +474,7 @@ export function UsersSection({ currentUser, notify }: { currentUser: PanelUser; 
 								<Toggle
 									key={p.key}
 									checked={editingUser.permissions[p.key]}
-									onChange={(next) =>
+									onCheckedChange={(next) =>
 										setEditingUser({
 											...editingUser,
 											permissions: { ...editingUser.permissions, [p.key]: next },

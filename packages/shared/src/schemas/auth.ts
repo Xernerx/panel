@@ -99,6 +99,8 @@ export const PanelServerSettingsSchema = z.object({
 	serverName: z.string().min(1).max(100),
 	cloudflareDomain: z.string().max(255).optional(),
 	pulseAdmins: z.array(z.string()).default([]),
+	hasDefaultGitToken: z.boolean().default(false),
+	defaultGitUsername: z.string().max(100).optional(),
 	setupCompleted: z.boolean().default(false),
 	setupCompletedAt: z.string().optional(),
 });

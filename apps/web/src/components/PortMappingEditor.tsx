@@ -1,9 +1,9 @@
 /** @format */
 
 import React from 'react';
-import { Plus, Trash2 } from 'lucide-react';
+import { ArrowRight, Plus, Trash2 } from 'lucide-react';
 import type { ProjectPortMapping } from '@xernerx/panel-shared';
-import { Button } from './suite/primitives';
+import { Button, Input, Selector } from '@xernerx/react-ui';
 
 export function PortMappingEditor({ value, onChange }: { value: ProjectPortMapping[]; onChange: (next: ProjectPortMapping[]) => void }) {
 	const duplicateKeys = new Set<string>();
@@ -28,73 +28,84 @@ export function PortMappingEditor({ value, onChange }: { value: ProjectPortMappi
 	};
 
 	return (
-		<div className="space-y-2">
-			<div className="flex items-center justify-between gap-2">
-				<div>
-					<div className="text-xs font-semibold text-(--text)">Port Mappings</div>
-					<div className="text-[11px] text-(--text-muted)">Optional host ports — Cloudflare Tunnel routes directly to container ports without exposing host ports.</div>
+		<div className="rounded-2xl border border-(--border)/12 bg-(--background)/40 p-4 space-y-3">
+			<div className="flex items-start justify-between gap-3">
+				<div className="min-w-0">
+					<div className="text-xs font-bold text-(--text)">Port Mappings</div>
+					<div className="text-[11px] text-(--text-muted) mt-0.5 leading-relaxed">
+						Optional host ports — Cloudflare Tunnel routes directly to container ports without exposing host ports.
+					</div>
 				</div>
-				<Button type="button" size="sm" variant="ghost" onClick={addRow}>
+				<Button type="button" size="sm" variant="secondary" onClick={addRow} className="shrink-0 whitespace-nowrap rounded-full">
 					<Plus className="h-3.5 w-3.5" /> Add Port
 				</Button>
 			</div>
 
 			{value.length > 0 && (
-				<div className="divide-y divide-(--border)/10 border-t border-b border-(--border)/10">
+				<div className="space-y-2 border-t border-(--border)/10 pt-3">
+					<div className="hidden sm:grid sm:grid-cols-[1fr_auto_1fr_92px_32px] gap-2 px-1 text-[10px] font-semibold uppercase tracking-wider text-(--text-muted)">
+						<span>Host Port</span>
+						<span aria-hidden="true" />
+						<span>Container Port</span>
+						<span>Protocol</span>
+						<span aria-hidden="true" />
+					</div>
 					{value.map((row, idx) => {
 						const invalidHost = !Number.isInteger(row.hostPort) || row.hostPort < 1 || row.hostPort > 65535;
 						const invalidContainer = !Number.isInteger(row.containerPort) || row.containerPort < 1 || row.containerPort > 65535;
 						const isDup = duplicateKeys.has(`${row.hostPort}/${row.protocol}`);
 						return (
-							<div key={idx} className="py-2 flex flex-wrap items-center gap-2">
-								<div className="flex-1 min-w-[110px]">
-									<input
-										type="number"
-										min={1}
-										max={65535}
-										value={row.hostPort || ''}
-										onChange={(e) => updateRow(idx, { hostPort: Number.parseInt(e.target.value, 10) || 0 })}
-										placeholder="Host port"
+							<div key={idx} className="space-y-1">
+								<div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr_92px_32px] items-center gap-2">
+									<Input
+										type="text"
+										inputMode="numeric"
+										value={row.hostPort ? String(row.hostPort) : ''}
+										onChange={(e) => {
+											const cleaned = e.target.value.replace(/[^\d]/g, '');
+											updateRow(idx, { hostPort: cleaned ? Number.parseInt(cleaned, 10) : 0 });
+										}}
+										placeholder="8080"
 										aria-label="Host port"
-										className={`h-9 w-full rounded-xl border bg-(--background)/65 px-3 font-mono text-xs text-(--text) outline-none transition focus:border-(--accent)/60 ${
-											invalidHost || isDup ? 'border-[var(--accent-red)]/60' : 'border-(--border)/15'
-										}`}
+										aria-invalid={invalidHost || isDup}
+										className={`h-9 font-mono text-xs ${invalidHost || isDup ? 'border-[var(--accent-red)]/60' : ''}`}
 									/>
-								</div>
-								<span className="text-xs font-mono text-(--text-muted)">→</span>
-								<div className="flex-1 min-w-[110px]">
-									<input
-										type="number"
-										min={1}
-										max={65535}
-										value={row.containerPort || ''}
-										onChange={(e) => updateRow(idx, { containerPort: Number.parseInt(e.target.value, 10) || 0 })}
-										placeholder="Container port"
+									<ArrowRight className="hidden sm:block h-3.5 w-3.5 text-(--text-muted)/60 shrink-0" aria-hidden="true" />
+									<Input
+										type="text"
+										inputMode="numeric"
+										value={row.containerPort ? String(row.containerPort) : ''}
+										onChange={(e) => {
+											const cleaned = e.target.value.replace(/[^\d]/g, '');
+											updateRow(idx, { containerPort: cleaned ? Number.parseInt(cleaned, 10) : 0 });
+										}}
+										placeholder="8080"
 										aria-label="Container port"
-										className={`h-9 w-full rounded-xl border bg-(--background)/65 px-3 font-mono text-xs text-(--text) outline-none transition focus:border-(--accent)/60 ${
-											invalidContainer ? 'border-[var(--accent-red)]/60' : 'border-(--border)/15'
-										}`}
+										aria-invalid={invalidContainer}
+										className={`h-9 font-mono text-xs ${invalidContainer ? 'border-[var(--accent-red)]/60' : ''}`}
 									/>
+									<Selector
+										size="sm"
+										value={row.protocol}
+										onChange={(next) => updateRow(idx, { protocol: next as 'tcp' | 'udp' })}
+										options={[
+											{ value: 'tcp', label: 'TCP' },
+											{ value: 'udp', label: 'UDP' },
+										]}
+										toggleClassName="h-9 font-mono"
+									/>
+									<button
+										type="button"
+										onClick={() => removeRow(idx)}
+										title="Remove port"
+										aria-label="Remove port"
+										className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-(--text-muted) transition hover:bg-[var(--accent-red)]/10 hover:text-[var(--accent-red)]"
+									>
+										<Trash2 className="h-3.5 w-3.5" />
+									</button>
 								</div>
-								<select
-									value={row.protocol}
-									onChange={(e) => updateRow(idx, { protocol: e.target.value as 'tcp' | 'udp' })}
-									aria-label="Protocol"
-									className="h-9 rounded-xl border border-(--border)/15 bg-(--background)/80 px-2.5 font-mono text-xs text-(--text) outline-none focus:border-(--accent)/60"
-								>
-									<option value="tcp">TCP</option>
-									<option value="udp">UDP</option>
-								</select>
-								<button
-									type="button"
-									onClick={() => removeRow(idx)}
-									title="Remove port"
-									className="cursor-pointer rounded-lg p-1.5 text-(--text-muted) transition hover:text-[var(--accent-red)]"
-								>
-									<Trash2 className="h-3.5 w-3.5" />
-								</button>
 								{isDup && (
-									<div className="w-full text-[11px] text-[var(--accent-red)]">
+									<div role="alert" className="px-1 text-[11px] text-[var(--accent-red)]">
 										Duplicate host port {row.hostPort}/{row.protocol}
 									</div>
 								)}

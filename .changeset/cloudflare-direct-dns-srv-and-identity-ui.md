@@ -1,0 +1,11 @@
+---
+'@xernerx/panel-shared': minor
+'@xernerx/panel-daemon': minor
+'@xernerx/panel-web': minor
+---
+
+- **Server-wide Git PAT & Easypanel-style Source/Build tab**: store an encrypted default Git Personal Access Token (`hasDefaultGitToken`, optional `defaultGitUsername`) in Server Settings with a one-click GitHub PAT verifier (`POST /api/v1/system/git/test`), live GitHub repository & branch pickers (`GET /api/v1/system/git/github/repos`, `/branches`), switchable service source types (`Upload`, `GitHub`, `Docker Image`, `Git`, `Dockerfile`), monorepo `Build Path` normalization, optional GitHub **Commit Status** reporting during deployments, and a Build strategy + smart JS/TS/Python runtime & scripts configuration (`runtimeEngine`, `runtimeVersion`, `packageManager`, `installCommand`, `buildCommand`, `startCommand`).
+- **Service & Database Launcher**: add an Easypanel-inspired New Service launcher (`App`, `Postgres`, `MySQL`, `MariaDB`, `Mongo`, `Redis`, `Compose`) with version/image selectors, auto-generated strong passwords, copyable internal connection URLs on the shared project Docker network, and a Database Connection strip on the service Overview tab.
+- **Domains, Direct DNS & Used Ports**: rename the Server Settings Cloudflare tab to **Domains** with a global **Active Domains** overview, **Used Ports** conflict table, Direct DNS (DNS-only `A` + optional `SRV` presets such as Minecraft and TeamSpeak) with auto-detected public IPv4/override, and rename the General card to **Identity & Location**.
+- **VS Code File Browser, `@xernerx/terminal` Logs & Suite UI**: upgrade `FileBrowser` to a VS Code-style multi-tab workbench powered by `@xernerx/react-components/code`, integrate app-wide Xernerx Suite `dirtyState` (`ToastProvider` `remind` bar + `PreventLossConfirmation`) and `DialogProvider` modals, convert Users/Deployments/Env into responsive tables, redesign the service header into a sleek action card bar, unify `@xernerx/terminal`-styled **Process Logs** and **Deployment Logs** with smart auto-switching, live cross-tab sync, and same-call line grouping.
+- **Container lifecycle & static serving**: enable Docker `HostConfig.Init = true` (`tini` PID 1) with a 3s stop/restart fallback timeout and action button loading states for instant service pause/restart, and enable `@fastify/static` wildcard serving for instant web-only updates.

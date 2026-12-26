@@ -1,10 +1,16 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
+import { ToastProvider } from '@xernerx/react-providers';
 import App from './App';
+import { DialogProvider } from './components/suite/DialogProvider';
 import './index.css';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
 	<React.StrictMode>
-		<App />
+		<ToastProvider>
+			<DialogProvider>
+				<App />
+			</DialogProvider>
+		</ToastProvider>
 	</React.StrictMode>
 );

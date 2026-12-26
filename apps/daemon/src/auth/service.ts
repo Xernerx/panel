@@ -13,7 +13,7 @@ import {
 	type PanelUser,
 	type UpdateUserInput,
 } from '@xernerx/panel-shared';
-import type { PanelVault } from '../store/vault.js';
+import type { EncryptedBlob, PanelVault } from '../store/vault.js';
 import { canVerifySystemSshPassword, verifySystemSshPassword } from './ssh-verify.js';
 
 interface StoredPanelUser {
@@ -34,6 +34,10 @@ interface StoredPanelUser {
 
 export const SESSION_COOKIE_NAME = 'xernerx_panel_session';
 export const INTERNAL_BRIDGE_HEADER = 'x-panel-bridge-internal';
+
+interface StoredServerSettings extends Omit<PanelServerSettings, 'hasDefaultGitToken'> {
+	encryptedDefaultGitToken?: EncryptedBlob;
+}
 
 const USERS_FILE = 'users.json';
 const SETTINGS_FILE = 'server-settings.json';
@@ -172,25 +176,78 @@ export class PanelAuthService {
 		};
 	}
 
+	private readServerSettingsRaw(): Partial<StoredServerSettings> {
+		return this.vault.readJson<Partial<StoredServerSettings>>(SETTINGS_FILE, {});
+	}
+
 	public getServerSettings(): PanelServerSettings {
-		const saved = this.vault.readJson<Partial<PanelServerSettings>>(SETTINGS_FILE, {});
+		const saved = this.readServerSettingsRaw();
 		return {
 			serverName: saved.serverName || os.hostname(),
 			cloudflareDomain: saved.cloudflareDomain || undefined,
 			pulseAdmins: Array.isArray(saved.pulseAdmins) ? saved.pulseAdmins : [],
+			hasDefaultGitToken: Boolean(saved.encryptedDefaultGitToken),
+			defaultGitUsername: saved.defaultGitUsername || undefined,
 			setupCompleted: Boolean(saved.setupCompleted),
 			setupCompletedAt: saved.setupCompletedAt,
 		};
 	}
 
-	public saveServerSettings(patch: Partial<PanelServerSettings>): PanelServerSettings {
+	public saveServerSettings(patch: Partial<Omit<PanelServerSettings, 'hasDefaultGitToken'>>): PanelServerSettings {
+		const raw = this.readServerSettingsRaw();
 		const current = this.getServerSettings();
-		const next: PanelServerSettings = {
-			...current,
-			...patch,
+		const nextRaw: StoredServerSettings = {
+			serverName: patch.serverName ?? current.serverName,
+			cloudflareDomain: 'cloudflareDomain' in patch ? patch.cloudflareDomain : current.cloudflareDomain,
+			pulseAdmins: patch.pulseAdmins ?? current.pulseAdmins,
+			defaultGitUsername: 'defaultGitUsername' in patch ? patch.defaultGitUsername : current.defaultGitUsername,
+			setupCompleted: patch.setupCompleted ?? current.setupCompleted,
+			setupCompletedAt: patch.setupCompletedAt ?? current.setupCompletedAt,
+			encryptedDefaultGitToken: raw.encryptedDefaultGitToken,
 		};
-		this.vault.writeJson(SETTINGS_FILE, next);
-		return next;
+		this.vault.writeJson(SETTINGS_FILE, nextRaw);
+		return this.getServerSettings();
+	}
+
+	public setDefaultGitCredentials(opts: { token?: string | null; username?: string | null }): PanelServerSettings {
+		const raw = this.readServerSettingsRaw();
+		const current = this.getServerSettings();
+		let encryptedDefaultGitToken = raw.encryptedDefaultGitToken;
+		if (opts.token !== undefined) {
+			const clean = typeof opts.token === 'string' ? opts.token.trim() : '';
+			encryptedDefaultGitToken = clean ? this.vault.encrypt(clean) : undefined;
+		}
+		let defaultGitUsername = current.defaultGitUsername;
+		if (opts.username !== undefined) {
+			const cleanUser = typeof opts.username === 'string' ? opts.username.trim() : '';
+			defaultGitUsername = cleanUser || undefined;
+		}
+		const nextRaw: StoredServerSettings = {
+			serverName: current.serverName,
+			cloudflareDomain: current.cloudflareDomain,
+			pulseAdmins: current.pulseAdmins,
+			defaultGitUsername,
+			setupCompleted: current.setupCompleted,
+			setupCompletedAt: current.setupCompletedAt,
+			encryptedDefaultGitToken,
+		};
+		this.vault.writeJson(SETTINGS_FILE, nextRaw);
+		return this.getServerSettings();
+	}
+
+	public getDefaultGitCredentials(): { token?: string; username?: string } {
+		const raw = this.readServerSettingsRaw();
+		if (!raw.encryptedDefaultGitToken) {
+			return { username: raw.defaultGitUsername || undefined };
+		}
+		try {
+			return {
+				token: this.vault.decrypt(raw.encryptedDefaultGitToken),
+				username: raw.defaultGitUsername || undefined,
+			};
+		} catch {
+			return { username: raw.defaultGitUsername || undefined };
+		}
 	}
 
 	public hasOwner(): boolean {

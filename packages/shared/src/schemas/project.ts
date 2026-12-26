@@ -4,7 +4,28 @@ import { ServiceDomainSchema } from './cloudflare.js';
 export const ProjectBuildModeSchema = z.enum(['auto', 'compose', 'dockerfile']);
 export type ProjectBuildMode = z.infer<typeof ProjectBuildModeSchema>;
 
-export const ServiceKindSchema = z.enum(['git', 'image', 'dockerfile', 'compose']);
+export const RuntimeEngineSchema = z.enum(['auto', 'node', 'bun', 'deno', 'python', 'static', 'shell']);
+export type RuntimeEngine = z.infer<typeof RuntimeEngineSchema>;
+
+export const PackageManagerSchema = z.enum(['auto', 'pnpm', 'npm', 'yarn', 'bun', 'pip', 'uv', 'poetry']);
+export type PackageManager = z.infer<typeof PackageManagerSchema>;
+
+export const DetectedRuntimeInfoSchema = z.object({
+	hasDockerfile: z.boolean(),
+	hasCompose: z.boolean(),
+	engine: z.enum(['node', 'bun', 'deno', 'python', 'static', 'shell', 'unknown']),
+	engineSource: z.string().optional(),
+	engineVersion: z.string().optional(),
+	packageManager: z.enum(['pnpm', 'npm', 'yarn', 'bun', 'pip', 'uv', 'poetry']).optional(),
+	packageManagerSource: z.string().optional(),
+	installCommand: z.string().optional(),
+	buildCommand: z.string().optional(),
+	startCommand: z.string().optional(),
+	entryFile: z.string().optional(),
+});
+export type DetectedRuntimeInfo = z.infer<typeof DetectedRuntimeInfoSchema>;
+
+export const ServiceKindSchema = z.enum(['git', 'image', 'dockerfile', 'compose', 'folder']);
 export type ServiceKind = z.infer<typeof ServiceKindSchema>;
 
 export const ServicePresetSchema = z.enum(['custom', 'postgres', 'redis', 'mysql', 'mariadb', 'mongo']);
@@ -90,9 +111,16 @@ export const ProjectServiceSchema = z.object({
 	branch: z.string().min(1).max(128).default('main'),
 	rootDir: z.string().max(255).default('.'),
 	buildMode: ProjectBuildModeSchema.default('auto'),
+	runtimeEngine: RuntimeEngineSchema.default('auto'),
+	runtimeVersion: z.string().max(32).optional(),
+	packageManager: PackageManagerSchema.default('auto'),
+	installCommand: z.string().max(512).optional(),
+	buildCommand: z.string().max(512).optional(),
+	startCommand: z.string().max(512).optional(),
 	composeFile: z.string().max(255).optional(),
 	dockerfilePath: z.string().max(255).optional(),
 	hasGitToken: z.boolean().default(false),
+	githubCommitStatus: z.boolean().default(false),
 	webhookSecret: z.string().optional(),
 	autoDeployWebhook: z.boolean().default(true),
 	// Docker image fields (when kind === 'image')
@@ -132,9 +160,16 @@ export const CreateProjectServiceInputSchema = z
 		branch: z.string().trim().min(1).max(128).default('main'),
 		rootDir: z.string().trim().max(255).default('.'),
 		buildMode: ProjectBuildModeSchema.default('auto'),
+		runtimeEngine: RuntimeEngineSchema.optional(),
+		runtimeVersion: z.string().trim().max(32).optional(),
+		packageManager: PackageManagerSchema.optional(),
+		installCommand: z.string().trim().max(512).optional(),
+		buildCommand: z.string().trim().max(512).optional(),
+		startCommand: z.string().trim().max(512).optional(),
 		composeFile: z.string().trim().max(255).optional(),
 		dockerfilePath: z.string().trim().max(255).optional(),
 		gitToken: z.string().trim().max(512).optional(),
+		githubCommitStatus: z.boolean().optional(),
 		autoDeployWebhook: z.boolean().default(true),
 		image: z.string().trim().min(1).max(255).optional(),
 		command: z.array(z.string()).default([]),
@@ -172,10 +207,17 @@ export type CreateProjectServiceInput = z.infer<typeof CreateProjectServiceInput
 
 export const UpdateProjectServiceInputSchema = z.object({
 	name: z.string().trim().min(1).max(100).optional(),
+	kind: ServiceKindSchema.optional(),
 	repoUrl: z.string().trim().url().optional(),
 	branch: z.string().trim().min(1).max(128).optional(),
 	rootDir: z.string().trim().max(255).optional(),
 	buildMode: ProjectBuildModeSchema.optional(),
+	runtimeEngine: RuntimeEngineSchema.optional(),
+	runtimeVersion: z.string().trim().max(32).nullable().optional(),
+	packageManager: PackageManagerSchema.optional(),
+	installCommand: z.string().trim().max(512).nullable().optional(),
+	buildCommand: z.string().trim().max(512).nullable().optional(),
+	startCommand: z.string().trim().max(512).nullable().optional(),
 	composeFile: z.string().trim().max(255).nullable().optional(),
 	dockerfilePath: z.string().trim().max(255).nullable().optional(),
 	image: z.string().trim().min(1).max(255).optional(),
@@ -186,6 +228,7 @@ export const UpdateProjectServiceInputSchema = z.object({
 	volumes: z.array(ProjectVolumeMountSchema).optional(),
 	restartPolicy: z.enum(['no', 'always', 'unless-stopped', 'on-failure']).optional(),
 	gitToken: z.string().trim().max(512).nullable().optional(),
+	githubCommitStatus: z.boolean().optional(),
 	autoDeployWebhook: z.boolean().optional(),
 });
 export type UpdateProjectServiceInput = z.infer<typeof UpdateProjectServiceInputSchema>;

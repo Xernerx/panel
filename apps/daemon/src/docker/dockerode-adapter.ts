@@ -225,11 +225,11 @@ export class DockerodeAdapter implements DockerAdapter {
 		await this.docker.getContainer(id).start();
 	}
 
-	public async stopContainer(id: string, timeoutSeconds = 10): Promise<void> {
+	public async stopContainer(id: string, timeoutSeconds = 3): Promise<void> {
 		await this.docker.getContainer(id).stop({ t: timeoutSeconds });
 	}
 
-	public async restartContainer(id: string, timeoutSeconds = 10): Promise<void> {
+	public async restartContainer(id: string, timeoutSeconds = 3): Promise<void> {
 		await this.docker.getContainer(id).restart({ t: timeoutSeconds });
 	}
 
@@ -262,6 +262,7 @@ export class DockerodeAdapter implements DockerAdapter {
 			Labels: options.labels,
 			ExposedPorts: exposedPorts,
 			HostConfig: {
+				Init: true,
 				PortBindings: portBindings,
 				Binds: binds.length > 0 ? binds : undefined,
 				RestartPolicy: { Name: options.restartPolicy || 'unless-stopped' },

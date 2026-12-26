@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import os from 'node:os';
 import type {
 	CloudflareAccount,
 	CloudflareTunnelStatus,
@@ -6,7 +7,9 @@ import type {
 	CloudflareZone,
 	CreateServiceDomainInput,
 	ServiceDomain,
+	ServiceDomainSrvConfig,
 	SetupCloudflareTunnelInput,
+	UpdateCloudflareDirectDnsInput,
 	UpdateServiceDomainInput,
 } from '@xernerx/panel-shared';
 import type { DockerAdapter } from '../docker/adapter.js';
@@ -33,9 +36,37 @@ interface StoredCloudflareConfig {
 	exposePanelHost?: string;
 	exposePanelZoneId?: string;
 	exposePanelDnsRecordId?: string;
+	directDnsEnabled?: boolean;
+	publicIpOverride?: string;
 	zones?: CloudflareZone[];
 	lastSyncedAt?: string;
 	lastError?: string;
+}
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+	const parts = ip.split('.').map(Number);
+	if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+	const [a, b] = parts as [number, number, number, number];
+	if (a === 10) return true; // 10.0.0.0/8
+	if (a === 127) return true; // 127.0.0.0/8 loopback
+	if (a === 169 && b === 254) return true; // link-local
+	if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+	if (a === 192 && b === 168) return true; // 192.168.0.0/16
+	if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / Tailscale
+	if (a === 0 || a >= 224) return true;
+	return false;
+}
+
+function detectPublicNicIpv4(): string | undefined {
+	const ifaces = os.networkInterfaces();
+	for (const entries of Object.values(ifaces)) {
+		for (const item of entries || []) {
+			if (item.family === 'IPv4' && !item.internal && !isPrivateOrReservedIpv4(item.address)) {
+				return item.address;
+			}
+		}
+	}
+	return undefined;
 }
 
 interface CfApiResponse<T> {
@@ -67,6 +98,8 @@ export class CloudflareTunnelService {
 	private readonly gitEngine: GitDeployEngine;
 	private readonly panelPort: number;
 	private readonly fetchImpl: FetchLike;
+	private cachedTraceIp?: string;
+	private cachedTraceAt = 0;
 
 	constructor(options: { vault: PanelVault; docker: DockerAdapter; gitEngine: GitDeployEngine; panelPort: number; fetchImpl?: FetchLike }) {
 		this.vault = options.vault;
@@ -74,6 +107,35 @@ export class CloudflareTunnelService {
 		this.gitEngine = options.gitEngine;
 		this.panelPort = options.panelPort;
 		this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
+	}
+
+	private async resolvePublicIp(): Promise<{ hasPublicNic: boolean; detectedPublicIp?: string }> {
+		const nicIp = detectPublicNicIpv4();
+		if (nicIp) {
+			return { hasPublicNic: true, detectedPublicIp: nicIp };
+		}
+		const now = Date.now();
+		if (this.cachedTraceIp && now - this.cachedTraceAt < 10 * 60_000) {
+			return { hasPublicNic: false, detectedPublicIp: this.cachedTraceIp };
+		}
+		try {
+			const res = await this.fetchImpl('https://1.1.1.1/cdn-cgi/trace', {
+				method: 'GET',
+				signal: AbortSignal.timeout(3000),
+			});
+			if (res.ok) {
+				const text = await res.text();
+				const match = text.match(/^ip=(\d{1,3}(?:\.\d{1,3}){3})$/m);
+				if (match?.[1] && !isPrivateOrReservedIpv4(match[1])) {
+					this.cachedTraceIp = match[1];
+					this.cachedTraceAt = now;
+					return { hasPublicNic: false, detectedPublicIp: match[1] };
+				}
+			}
+		} catch {
+			// offline or mocked fetch without trace handler
+		}
+		return { hasPublicNic: false, detectedPublicIp: this.cachedTraceIp };
 	}
 
 	private readConfig(): StoredCloudflareConfig {
@@ -85,7 +147,10 @@ export class CloudflareTunnelService {
 	}
 
 	private readDomains(): ServiceDomain[] {
-		return this.vault.readJson<ServiceDomain[]>(CF_DOMAINS_FILE, []);
+		return this.vault.readJson<ServiceDomain[]>(CF_DOMAINS_FILE, []).map((d) => ({
+			...d,
+			mode: d.mode || 'tunnel',
+		}));
 	}
 
 	private writeDomains(list: ServiceDomain[]): void {
@@ -318,6 +383,57 @@ export class CloudflareTunnelService {
 		return this.getStatus();
 	}
 
+	public async setPanelHost(hostname: string | null): Promise<CloudflareTunnelStatus> {
+		const cfg = this.readConfig();
+		const cleanHost = hostname
+			? hostname
+					.trim()
+					.replace(/^https?:\/\//i, '')
+					.replace(/\/.*$/, '')
+					.replace(/:\d+$/, '')
+					.toLowerCase() || undefined
+			: undefined;
+
+		const apiToken = this.getApiToken(cfg);
+		let exposePanelZoneId = cfg.exposePanelZoneId;
+		let exposePanelDnsRecordId = cfg.exposePanelDnsRecordId;
+
+		if (apiToken && cfg.tunnelId) {
+			if (cleanHost) {
+				const hostChanged = Boolean(cfg.exposePanelHost && cfg.exposePanelHost !== cleanHost);
+				if (hostChanged && cfg.exposePanelZoneId && cfg.exposePanelDnsRecordId) {
+					await this.deleteDnsCname(apiToken, cfg.exposePanelZoneId, cfg.exposePanelDnsRecordId).catch(() => {});
+					exposePanelZoneId = undefined;
+					exposePanelDnsRecordId = undefined;
+				}
+				const zone = (cfg.zones || []).find((z) => cleanHost === z.name.toLowerCase() || cleanHost.endsWith(`.${z.name.toLowerCase()}`));
+				if (zone) {
+					exposePanelZoneId = zone.id;
+					exposePanelDnsRecordId = await this.upsertDnsCname(apiToken, zone.id, cleanHost, cfg.tunnelId, exposePanelDnsRecordId);
+				}
+			} else if (cfg.exposePanelZoneId && cfg.exposePanelDnsRecordId) {
+				await this.deleteDnsCname(apiToken, cfg.exposePanelZoneId, cfg.exposePanelDnsRecordId).catch(() => {});
+				exposePanelZoneId = undefined;
+				exposePanelDnsRecordId = undefined;
+			}
+		}
+
+		const next: StoredCloudflareConfig = {
+			...cfg,
+			exposePanelHost: cleanHost,
+			exposePanelZoneId,
+			exposePanelDnsRecordId,
+			lastError: undefined,
+		};
+		this.writeConfig(next);
+
+		if (apiToken && cfg.accountId && cfg.tunnelId) {
+			await this.reconcileIngress();
+		}
+
+		return this.getStatus();
+	}
+
 	public async ensureCloudflaredContainer(forceRecreate = false): Promise<{ id: string }> {
 		const cfg = this.readConfig();
 		const tunnelToken = this.getTunnelToken(cfg);
@@ -395,10 +511,54 @@ export class CloudflareTunnelService {
 		this.writeConfig({});
 	}
 
+	public async updateDirectDnsSettings(input: UpdateCloudflareDirectDnsInput): Promise<CloudflareTunnelStatus> {
+		const cfg = this.readConfig();
+		const cleanOverride = input.publicIpOverride === null ? undefined : input.publicIpOverride?.trim() || cfg.publicIpOverride;
+		const next: StoredCloudflareConfig = {
+			...cfg,
+			directDnsEnabled: input.enabled,
+			publicIpOverride: input.publicIpOverride === undefined ? cfg.publicIpOverride : cleanOverride,
+		};
+		this.writeConfig(next);
+
+		// If effective public IP changed and we have active Direct DNS domains, reconcile their A-records
+		const apiToken = this.getApiToken(next);
+		if (apiToken && input.enabled) {
+			const { detectedPublicIp } = await this.resolvePublicIp();
+			const effectiveIp = next.publicIpOverride || detectedPublicIp;
+			if (effectiveIp) {
+				const domains = this.readDomains();
+				let changed = false;
+				for (const d of domains) {
+					if (d.mode === 'dns' && d.enabled && d.targetIp !== effectiveIp) {
+						try {
+							d.dnsRecordId = await this.upsertDnsARecord(apiToken, d.zoneId, d.hostname, effectiveIp, d.dnsRecordId);
+							d.targetIp = effectiveIp;
+							d.status = 'active';
+							d.lastError = undefined;
+							d.updatedAt = new Date().toISOString();
+							changed = true;
+						} catch (err) {
+							d.status = 'error';
+							d.lastError = err instanceof Error ? err.message : String(err);
+							changed = true;
+						}
+					}
+				}
+				if (changed) this.writeDomains(domains);
+			}
+		}
+
+		return this.getStatus();
+	}
+
 	public async getStatus(): Promise<CloudflareTunnelStatus> {
 		const cfg = this.readConfig();
 		const domains = this.readDomains();
 		const activeDomainsCount = domains.filter((d) => d.enabled).length;
+		const { hasPublicNic, detectedPublicIp } = await this.resolvePublicIp();
+		const directDnsEnabled = cfg.directDnsEnabled !== undefined ? cfg.directDnsEnabled : hasPublicNic;
+		const effectivePublicIp = cfg.publicIpOverride || detectedPublicIp;
 
 		let containerStatus: CloudflareTunnelStatus['containerStatus'] = 'missing';
 		let containerId: string | undefined;
@@ -434,6 +594,11 @@ export class CloudflareTunnelService {
 			exposePanelHost: cfg.exposePanelHost,
 			zones: cfg.zones || [],
 			activeDomainsCount,
+			directDnsEnabled,
+			hasPublicNic,
+			detectedPublicIp,
+			publicIpOverride: cfg.publicIpOverride,
+			effectivePublicIp,
 			lastSyncedAt: cfg.lastSyncedAt,
 			lastError: cfg.lastError,
 		};
@@ -476,13 +641,82 @@ export class CloudflareTunnelService {
 		return created.id;
 	}
 
+	private async upsertDnsARecord(apiToken: string, zoneId: string, hostname: string, targetIp: string, existingRecordId?: string): Promise<string> {
+		const payload = {
+			type: 'A',
+			name: hostname,
+			content: targetIp,
+			proxied: false,
+			ttl: 1,
+		};
+
+		let recordId = existingRecordId;
+		if (!recordId) {
+			try {
+				const existing = await this.cfRequest<Array<{ id: string; type: string; name: string }>>(
+					apiToken,
+					'GET',
+					`/zones/${zoneId}/dns_records?type=A&name=${encodeURIComponent(hostname)}`
+				);
+				recordId = existing?.[0]?.id;
+			} catch {
+				// continue to create
+			}
+		}
+
+		if (recordId) {
+			const updated = await this.cfRequest<{ id: string }>(apiToken, 'PUT', `/zones/${zoneId}/dns_records/${recordId}`, payload);
+			return updated.id || recordId;
+		}
+
+		const created = await this.cfRequest<{ id: string }>(apiToken, 'POST', `/zones/${zoneId}/dns_records`, payload);
+		return created.id;
+	}
+
+	private async upsertDnsSrvRecord(apiToken: string, zoneId: string, hostname: string, port: number, srv: ServiceDomainSrvConfig, existingRecordId?: string): Promise<string> {
+		const srvName = `${srv.service.toLowerCase()}.${srv.proto.toLowerCase()}.${hostname}`;
+		const payload = {
+			type: 'SRV',
+			name: srvName,
+			ttl: 1,
+			data: {
+				priority: srv.priority,
+				weight: srv.weight,
+				port,
+				target: hostname,
+			},
+		};
+
+		let recordId = existingRecordId;
+		if (!recordId) {
+			try {
+				const existing = await this.cfRequest<Array<{ id: string; type: string; name: string }>>(
+					apiToken,
+					'GET',
+					`/zones/${zoneId}/dns_records?type=SRV&name=${encodeURIComponent(srvName)}`
+				);
+				recordId = existing?.[0]?.id;
+			} catch {
+				// continue to create
+			}
+		}
+
+		if (recordId) {
+			const updated = await this.cfRequest<{ id: string }>(apiToken, 'PUT', `/zones/${zoneId}/dns_records/${recordId}`, payload);
+			return updated.id || recordId;
+		}
+
+		const created = await this.cfRequest<{ id: string }>(apiToken, 'POST', `/zones/${zoneId}/dns_records`, payload);
+		return created.id;
+	}
+
 	private async deleteDnsCname(apiToken: string, zoneId: string, dnsRecordId: string): Promise<void> {
 		await this.cfRequest<unknown>(apiToken, 'DELETE', `/zones/${zoneId}/dns_records/${dnsRecordId}`);
 	}
 
 	public buildIngressRules(): Array<Record<string, unknown>> {
 		const cfg = this.readConfig();
-		const domains = this.readDomains().filter((d) => d.enabled);
+		const domains = this.readDomains().filter((d) => d.enabled && d.mode === 'tunnel');
 		const servicesById = new Map(this.gitEngine.listServices().map((s) => [s.id, s]));
 
 		const ingress: Array<Record<string, unknown>> = [];
@@ -546,7 +780,7 @@ export class CloudflareTunnelService {
 		const service = this.gitEngine.getService(serviceId);
 		if (!service) return;
 
-		const serviceDomains = this.listDomains(serviceId).filter((d) => d.enabled);
+		const serviceDomains = this.listDomains(serviceId).filter((d) => d.enabled && d.mode === 'tunnel');
 		if (serviceDomains.length === 0) return;
 
 		try {
@@ -573,7 +807,7 @@ export class CloudflareTunnelService {
 	}
 
 	private async attachAllRoutedServices(): Promise<void> {
-		const domains = this.readDomains().filter((d) => d.enabled);
+		const domains = this.readDomains().filter((d) => d.enabled && d.mode === 'tunnel');
 		const uniqueServiceIds = Array.from(new Set(domains.map((d) => d.serviceId)));
 		for (const serviceId of uniqueServiceIds) {
 			await this.attachServiceToTunnel(serviceId);
@@ -588,7 +822,12 @@ export class CloudflareTunnelService {
 	public async createDomain(serviceId: string, input: CreateServiceDomainInput): Promise<ServiceDomain> {
 		const cfg = this.readConfig();
 		const apiToken = this.getApiToken(cfg);
-		if (!apiToken || !cfg.accountId || !cfg.tunnelId) {
+		const mode = input.mode || 'tunnel';
+
+		if (!apiToken) {
+			throw new CloudflareTunnelError('Connect a Cloudflare API Token in Server Settings first', 400);
+		}
+		if (mode === 'tunnel' && (!cfg.accountId || !cfg.tunnelId)) {
 			throw new CloudflareTunnelError('Configure a Cloudflare Tunnel in Server Settings first', 400);
 		}
 
@@ -613,15 +852,68 @@ export class CloudflareTunnelService {
 		}
 
 		const now = new Date().toISOString();
+
+		if (mode === 'dns') {
+			const { hasPublicNic, detectedPublicIp } = await this.resolvePublicIp();
+			const directDnsEnabled = cfg.directDnsEnabled !== undefined ? cfg.directDnsEnabled : hasPublicNic;
+			const targetIp = cfg.publicIpOverride || detectedPublicIp;
+			if (!directDnsEnabled) {
+				throw new CloudflareTunnelError('Enable Direct DNS (A-records) in Server Settings → Cloudflare first', 400);
+			}
+			if (!targetIp) {
+				throw new CloudflareTunnelError('No public IPv4 detected — set a Public IP override in Server Settings → Cloudflare', 400);
+			}
+			const hostPort = input.hostPort!;
+			const domain: ServiceDomain = {
+				id: crypto.randomUUID(),
+				serviceId: service.id,
+				projectId: service.projectId,
+				mode: 'dns',
+				hostname,
+				zoneId: zone.id,
+				zoneName: zone.name,
+				containerPort: input.containerPort || hostPort,
+				hostPort,
+				targetIp,
+				protocol: input.protocol === 'udp' ? 'udp' : 'tcp',
+				noTlsVerify: false,
+				srv: input.srv,
+				enabled: true,
+				status: 'pending',
+				createdAt: now,
+				updatedAt: now,
+			};
+
+			try {
+				domain.dnsRecordId = await this.upsertDnsARecord(apiToken, zone.id, hostname, targetIp);
+				if (domain.srv) {
+					domain.srvRecordId = await this.upsertDnsSrvRecord(apiToken, zone.id, hostname, hostPort, domain.srv);
+				}
+				domain.status = 'active';
+				domain.lastError = undefined;
+				domain.updatedAt = new Date().toISOString();
+				existingDomains.unshift(domain);
+				this.writeDomains(existingDomains);
+				return domain;
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				if (domain.dnsRecordId && !domain.srvRecordId && domain.srv) {
+					await this.deleteDnsCname(apiToken, zone.id, domain.dnsRecordId).catch(() => {});
+				}
+				throw new CloudflareTunnelError(msg, err instanceof CloudflareTunnelError ? err.statusCode : 502);
+			}
+		}
+
 		const domain: ServiceDomain = {
 			id: crypto.randomUUID(),
 			serviceId: service.id,
 			projectId: service.projectId,
+			mode: 'tunnel',
 			hostname,
 			zoneId: zone.id,
 			zoneName: zone.name,
-			containerPort: input.containerPort,
-			protocol: input.protocol || 'http',
+			containerPort: input.containerPort!,
+			protocol: input.protocol === 'https' || input.protocol === 'tcp' ? input.protocol : 'http',
 			pathPrefix: input.pathPrefix || undefined,
 			noTlsVerify: Boolean(input.noTlsVerify),
 			enabled: true,
@@ -631,7 +923,7 @@ export class CloudflareTunnelService {
 		};
 
 		try {
-			domain.dnsRecordId = await this.upsertDnsCname(apiToken, zone.id, hostname, cfg.tunnelId);
+			domain.dnsRecordId = await this.upsertDnsCname(apiToken, zone.id, hostname, cfg.tunnelId!);
 			existingDomains.unshift(domain);
 			this.writeDomains(existingDomains);
 
@@ -668,12 +960,49 @@ export class CloudflareTunnelService {
 		const next: ServiceDomain = {
 			...current,
 			containerPort: input.containerPort ?? current.containerPort,
+			hostPort: input.hostPort ?? current.hostPort,
 			protocol: input.protocol ?? current.protocol,
 			pathPrefix: input.pathPrefix === null ? undefined : (input.pathPrefix ?? current.pathPrefix),
 			noTlsVerify: input.noTlsVerify ?? current.noTlsVerify,
+			srv: input.srv === null ? undefined : (input.srv ?? current.srv),
 			enabled: input.enabled ?? current.enabled,
 			updatedAt: new Date().toISOString(),
 		};
+
+		if (next.mode === 'dns') {
+			const cfg = this.readConfig();
+			const apiToken = this.getApiToken(cfg);
+			if (!apiToken) throw new CloudflareTunnelError('Cloudflare API Token not configured', 400);
+
+			if (!next.enabled) {
+				if (next.dnsRecordId) {
+					await this.deleteDnsCname(apiToken, next.zoneId, next.dnsRecordId).catch(() => {});
+					next.dnsRecordId = undefined;
+				}
+				if (next.srvRecordId) {
+					await this.deleteDnsCname(apiToken, next.zoneId, next.srvRecordId).catch(() => {});
+					next.srvRecordId = undefined;
+				}
+				next.status = 'pending';
+			} else {
+				const { detectedPublicIp } = await this.resolvePublicIp();
+				const targetIp = cfg.publicIpOverride || detectedPublicIp || next.targetIp;
+				if (!targetIp) throw new CloudflareTunnelError('No public IP available for Direct DNS record', 400);
+				next.targetIp = targetIp;
+				next.dnsRecordId = await this.upsertDnsARecord(apiToken, next.zoneId, next.hostname, targetIp, next.dnsRecordId);
+				if (next.srv) {
+					next.srvRecordId = await this.upsertDnsSrvRecord(apiToken, next.zoneId, next.hostname, next.hostPort || next.containerPort, next.srv, next.srvRecordId);
+				} else if (next.srvRecordId) {
+					await this.deleteDnsCname(apiToken, next.zoneId, next.srvRecordId).catch(() => {});
+					next.srvRecordId = undefined;
+				}
+				next.status = 'active';
+			}
+			next.lastError = undefined;
+			list[idx] = next;
+			this.writeDomains(list);
+			return next;
+		}
 
 		list[idx] = next;
 		this.writeDomains(list);
@@ -696,12 +1025,19 @@ export class CloudflareTunnelService {
 
 		const cfg = this.readConfig();
 		const apiToken = this.getApiToken(cfg);
-		if (apiToken && target.dnsRecordId) {
-			await this.deleteDnsCname(apiToken, target.zoneId, target.dnsRecordId).catch(() => {});
+		if (apiToken) {
+			if (target.dnsRecordId) {
+				await this.deleteDnsCname(apiToken, target.zoneId, target.dnsRecordId).catch(() => {});
+			}
+			if (target.srvRecordId) {
+				await this.deleteDnsCname(apiToken, target.zoneId, target.srvRecordId).catch(() => {});
+			}
 		}
 
 		this.writeDomains(list.filter((d) => d.id !== domainId));
-		await this.reconcileIngress().catch(() => {});
+		if (target.mode === 'tunnel') {
+			await this.reconcileIngress().catch(() => {});
+		}
 		return true;
 	}
 
@@ -717,10 +1053,15 @@ export class CloudflareTunnelService {
 				if (d.dnsRecordId) {
 					await this.deleteDnsCname(apiToken, d.zoneId, d.dnsRecordId).catch(() => {});
 				}
+				if (d.srvRecordId) {
+					await this.deleteDnsCname(apiToken, d.zoneId, d.srvRecordId).catch(() => {});
+				}
 			}
 		}
 
 		this.writeDomains(list.filter((d) => d.serviceId !== serviceId));
-		await this.reconcileIngress().catch(() => {});
+		if (owned.some((d) => d.mode === 'tunnel')) {
+			await this.reconcileIngress().catch(() => {});
+		}
 	}
 }

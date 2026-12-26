@@ -3,8 +3,8 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Cloud, Eye, EyeOff, Globe, KeyRound, Laptop, Plus, Radio, Server, Shield, Terminal, UserPlus } from 'lucide-react';
 import type { PanelServerSettings, PanelUser } from '@xernerx/panel-shared';
-import { Badge, Button, Input } from './suite/primitives';
-import { XernerxLogo } from './suite/XernerxLogo';
+import { Badge, Button, Input } from '@xernerx/react-ui';
+import { XernerxLogo } from '@xernerx/react-components';
 import { apiFetch } from '../lib/api';
 
 interface SetupStatusResponse {

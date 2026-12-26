@@ -71,6 +71,7 @@ export async function createPanelServer(options?: {
 	const docker = options?.dockerAdapter ?? new DockerodeAdapter({ dockerHost: config.dockerHost, socketPath: config.dockerSocketPath });
 	const envService = new EnvVaultService(vault);
 	const gitEngine = new GitDeployEngine(vault, envService, docker, { dryRunDocker: options?.dryRunDocker });
+	gitEngine.setDefaultGitCredentialsProvider(() => auth.getDefaultGitCredentials());
 	const cloudflare = new CloudflareTunnelService({
 		vault,
 		docker,
@@ -117,7 +118,10 @@ export async function createPanelServer(options?: {
 		onSharesChanged: (usernames) => void pulseBridge.syncSharedUsers(usernames),
 		serviceMetrics,
 	});
-	await registerCloudflareRoutes(app, auth, cloudflare, gitEngine, pulseBridge);
+	await registerCloudflareRoutes(app, auth, cloudflare, gitEngine, pulseBridge, {
+		panelPort: config.port,
+		headlessPort: config.pulseHeadlessPort,
+	});
 	await registerEnvRoutes(app, auth, envService, gitEngine);
 	await registerFileRoutes(app, auth, fileService, gitEngine);
 	await registerPulseRoutes(app, { config, auth, pulseBridge, headlessSupervisor });
@@ -128,7 +132,7 @@ export async function createPanelServer(options?: {
 		await app.register(fastifyStatic, {
 			root: webDistDir,
 			prefix: '/',
-			wildcard: false,
+			wildcard: true,
 			setHeaders: (res, filePath) => {
 				if (filePath.endsWith('index.html')) {
 					res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -136,7 +140,7 @@ export async function createPanelServer(options?: {
 			},
 		});
 		app.setNotFoundHandler((req, reply) => {
-			if (req.url.startsWith('/api/') || req.url.startsWith('/ws/')) {
+			if (req.url.startsWith('/api/') || req.url.startsWith('/ws/') || req.url.startsWith('/assets/')) {
 				return reply.code(404).send({ error: 'Not found' });
 			}
 			reply.header('Cache-Control', 'no-store, no-cache, must-revalidate');

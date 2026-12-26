@@ -4,16 +4,22 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "vite --port 4061 --host",
+		"dev": "vite --host",
 		"build": "vite build",
 		"typecheck": "tsc --noEmit",
 		"preview": "vite preview --port 4061"
 	},
 	"dependencies": {
 		"@xernerx/panel-shared": "workspace:*",
+		"@xernerx/react-components": "^0.1.0",
+		"@xernerx/react-providers": "^0.1.0",
+		"@xernerx/react-ui": "^0.1.0",
+		"@xernerx/styles": "^0.1.0",
+		"framer-motion": "^14.14.0",
 		"lucide-react": "^0.511.0",
 		"react": "^19.1.0",
-		"react-dom": "^19.1.0"
+		"react-dom": "^19.1.0",
+		"react-syntax-highlighter": "^16.1.2"
 	},
 	"devDependencies": {
 		"@tailwindcss/vite": "^4.1.4",

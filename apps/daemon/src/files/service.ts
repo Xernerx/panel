@@ -76,7 +76,7 @@ export class FileBrowserService {
 				kind: 'project',
 				projectId: service.projectId,
 			});
-			if (service.kind === 'git' || service.kind === 'dockerfile' || service.kind === 'compose') {
+			if (service.kind === 'git' || service.kind === 'dockerfile' || service.kind === 'compose' || service.kind === 'folder') {
 				roots.push({
 					id: `service:${service.id}`,
 					label: `${prefix} (Workspace)`,

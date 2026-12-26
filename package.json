@@ -12,6 +12,7 @@
 		"dev": "node scripts/dev.mjs",
 		"dev:daemon": "pnpm --filter @xernerx/panel-daemon dev",
 		"dev:web": "pnpm --filter @xernerx/panel-web dev",
+		"deploy:local": "node scripts/deploy-local.mjs",
 		"build:shared": "pnpm --filter @xernerx/panel-shared build",
 		"build": "pnpm --filter @xernerx/panel-shared build && pnpm --filter @xernerx/panel-daemon build && pnpm --filter @xernerx/panel-web build",
 		"start": "pnpm --filter @xernerx/panel-daemon start",
