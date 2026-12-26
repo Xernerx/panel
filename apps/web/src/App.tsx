@@ -1,6 +1,6 @@
 /** @format */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, Cloud, Eye, EyeOff, FolderKanban, LogOut, PanelLeftClose, PanelLeftOpen, RefreshCw, Settings } from 'lucide-react';
 import { createPanelTranslator, type PanelLocale, type PanelServerSettings, type PanelUser } from '@xernerx/panel-shared';
 import { SetupWizard } from './components/SetupWizard';
@@ -106,23 +106,19 @@ export default function App() {
 		return () => window.removeEventListener('message', onNavMessage);
 	}, [isEmbed, loadSystemInfo]);
 
-	useEffect(() => {
-		if (!isEmbed || !authReady || !setupCompleted || authenticated) return;
-		let attempted = false;
+	const pendingSsoTokenRef = useRef<string | null>(null);
+	const ssoAttemptedRef = useRef<boolean>(false);
 
-		const onMessage = async (event: MessageEvent) => {
-			if (!isTrustedPulseParentEvent(event)) return;
-			const data = event.data as { type?: string; pulseToken?: string } | null;
-			if (!data || data.type !== 'xernerx-pulse:sso' || typeof data.pulseToken !== 'string' || !data.pulseToken || attempted) {
-				return;
-			}
-			attempted = true;
+	const runPulseSso = useCallback(
+		async (pulseToken: string) => {
+			if (!pulseToken || ssoAttemptedRef.current) return;
+			ssoAttemptedRef.current = true;
 			setAuthBusy(true);
 			setAuthError(null);
 			try {
 				const res = await apiFetch<{ ok: boolean; token: string; user: PanelUser }>('/api/v1/auth/pulse-sso', {
 					method: 'POST',
-					body: JSON.stringify({ pulseToken: data.pulseToken }),
+					body: JSON.stringify({ pulseToken }),
 				});
 				setStoredToken(res.token);
 				setCurrentUser(res.user);
@@ -133,12 +129,36 @@ export default function App() {
 			} finally {
 				setAuthBusy(false);
 			}
-		};
+		},
+		[loadSystemInfo]
+	);
 
-		window.addEventListener('message', onMessage);
+	// Listen for Pulse SSO token immediately on mount (even before authReady completes) so onLoad postMessage is never missed
+	useEffect(() => {
+		if (!isEmbed) return;
+		const onSsoMessage = (event: MessageEvent) => {
+			if (!isTrustedPulseParentEvent(event)) return;
+			const data = event.data as { type?: string; pulseToken?: string } | null;
+			if (!data || data.type !== 'xernerx-pulse:sso' || typeof data.pulseToken !== 'string' || !data.pulseToken) {
+				return;
+			}
+			pendingSsoTokenRef.current = data.pulseToken;
+			if (authReady && setupCompleted && !authenticated) {
+				void runPulseSso(data.pulseToken);
+			}
+		};
+		window.addEventListener('message', onSsoMessage);
+		return () => window.removeEventListener('message', onSsoMessage);
+	}, [isEmbed, authReady, setupCompleted, authenticated, runPulseSso]);
+
+	useEffect(() => {
+		if (!isEmbed || !authReady || !setupCompleted || authenticated) return;
+		if (pendingSsoTokenRef.current && !ssoAttemptedRef.current) {
+			void runPulseSso(pendingSsoTokenRef.current);
+			return;
+		}
 		postMessageToPulseParent({ type: 'xernerx-panel:ready' });
-		return () => window.removeEventListener('message', onMessage);
-	}, [isEmbed, authReady, setupCompleted, authenticated, loadSystemInfo]);
+	}, [isEmbed, authReady, setupCompleted, authenticated, runPulseSso]);
 
 	useEffect(() => {
 		if (!isEmbed) return;

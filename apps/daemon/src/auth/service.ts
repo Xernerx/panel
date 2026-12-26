@@ -442,12 +442,23 @@ export class PanelAuthService {
 	public async authenticatePulseToken(pulseToken: string): Promise<{ ok: true; user: PanelUser } | { ok: false; error: string }> {
 		const users = this.listUsersRaw();
 		const pulseUsers = users.filter((u) => u.authType === 'pulse');
-		if (pulseUsers.length === 0) {
+		const pulseLink = this.vault.readJson<{ apiBaseUrl?: string; userId?: string; username?: string }>('pulse-link.json', {});
+		const hasLinkedOwner = Boolean(pulseLink.userId);
+		const hasVirtualPulseAccess = this.getPulseAdmins().length > 0;
+
+		if (pulseUsers.length === 0 && !hasLinkedOwner && !hasVirtualPulseAccess) {
 			return { ok: false, error: 'No Pulse-linked users configured on this Panel server' };
 		}
 
-		// Deduplicate trusted Pulse API base URLs from enrolled Pulse users
-		const trustedBases = Array.from(new Set(pulseUsers.map((u) => (u.pulseApiBaseUrl || 'https://pulse.xernerx.com').replace(/\/+$/, ''))));
+		// Deduplicate trusted Pulse API base URLs from enrolled Pulse users and pulse-link.json
+		const baseSet = new Set<string>(pulseUsers.map((u) => (u.pulseApiBaseUrl || 'https://pulse.xernerx.com').replace(/\/+$/, '')));
+		if (pulseLink.apiBaseUrl) {
+			baseSet.add(pulseLink.apiBaseUrl.replace(/\/+$/, ''));
+		}
+		if (baseSet.size === 0) {
+			baseSet.add('https://pulse.xernerx.com');
+		}
+		const trustedBases = Array.from(baseSet);
 
 		for (const apiBase of trustedBases) {
 			try {
@@ -469,6 +480,16 @@ export class PanelAuthService {
 				});
 
 				if (idx < 0) {
+					// If this server was set up with a Local owner and linked to Pulse Master in Settings,
+					// allow the linked Pulse owner to sign in via Pulse SSO seamlessly.
+					if (pulseLink.userId && data.user.id && pulseLink.userId === data.user.id) {
+						const owner = users.find((u) => u.role === 'owner');
+						if (owner) {
+							owner.lastLoginAt = new Date().toISOString();
+							this.writeUsersRaw(users);
+							return { ok: true, user: this.toPublicUser(owner) };
+						}
+					}
 					const verifiedName = data.user.username || '';
 					const virtualRole = verifiedName ? this.resolveVirtualPulseRole(verifiedName) : null;
 					if (verifiedName && virtualRole) {

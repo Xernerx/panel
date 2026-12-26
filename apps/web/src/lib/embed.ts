@@ -17,6 +17,17 @@ export function isAllowedPulseParentOrigin(origin: string): boolean {
 
 export function resolveVerifiedParentOrigin(): string | null {
 	if (cachedParentOrigin) return cachedParentOrigin;
+	if (typeof window !== 'undefined') {
+		try {
+			const paramOrigin = new URLSearchParams(window.location.search).get('parentOrigin')?.trim();
+			if (paramOrigin && isAllowedPulseParentOrigin(paramOrigin)) {
+				cachedParentOrigin = paramOrigin;
+				return paramOrigin;
+			}
+		} catch {
+			// ignore
+		}
+	}
 	if (typeof document === 'undefined' || !document.referrer) return null;
 	try {
 		const refOrigin = new URL(document.referrer).origin;
