@@ -9,7 +9,7 @@ allowBuilds:
     ssh2: false
 
 overrides:
-    '@xernerx/styles': 'file:../../packages/styles'
-    '@xernerx/react-providers': 'file:../../packages/react-providers'
-    '@xernerx/react-ui': 'file:../../packages/react-ui'
-    '@xernerx/react-components': 'file:../../packages/react-components'
+    '@xernerx/styles': 'file:./vendor/xernerx-styles-0.1.0.tgz'
+    '@xernerx/react-providers': 'file:./vendor/xernerx-react-providers-0.1.0.tgz'
+    '@xernerx/react-ui': 'file:./vendor/xernerx-react-ui-0.1.0.tgz'
+    '@xernerx/react-components': 'file:./vendor/xernerx-react-components-0.1.0.tgz'

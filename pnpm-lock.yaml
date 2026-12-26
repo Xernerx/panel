@@ -179,10 +179,10 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  '@xernerx/styles': file:../../packages/styles
-  '@xernerx/react-providers': file:../../packages/react-providers
-  '@xernerx/react-ui': file:../../packages/react-ui
-  '@xernerx/react-components': file:../../packages/react-components
+  '@xernerx/styles': file:./vendor/xernerx-styles-0.1.0.tgz
+  '@xernerx/react-providers': file:./vendor/xernerx-react-providers-0.1.0.tgz
+  '@xernerx/react-ui': file:./vendor/xernerx-react-ui-0.1.0.tgz
+  '@xernerx/react-components': file:./vendor/xernerx-react-components-0.1.0.tgz
 
 importers:
 
@@ -262,17 +262,17 @@ importers:
         specifier: workspace:*
         version: link:../../packages/shared
       '@xernerx/react-components':
-        specifier: file:../../../../packages/react-components
-        version: file:../../packages/react-components(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react-syntax-highlighter@16.1.2(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
+        specifier: file:../../vendor/xernerx-react-components-0.1.0.tgz
+        version: file:vendor/xernerx-react-components-0.1.0.tgz(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react-syntax-highlighter@16.1.2(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
       '@xernerx/react-providers':
-        specifier: file:../../../../packages/react-providers
-        version: file:../../packages/react-providers(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
+        specifier: file:../../vendor/xernerx-react-providers-0.1.0.tgz
+        version: file:vendor/xernerx-react-providers-0.1.0.tgz(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
       '@xernerx/react-ui':
-        specifier: file:../../../../packages/react-ui
-        version: file:../../packages/react-ui(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
+        specifier: file:../../vendor/xernerx-react-ui-0.1.0.tgz
+        version: file:vendor/xernerx-react-ui-0.1.0.tgz(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
       '@xernerx/styles':
-        specifier: file:../../../../packages/styles
-        version: file:../../packages/styles(tailwindcss@4.3.5)
+        specifier: file:../../vendor/xernerx-styles-0.1.0.tgz
+        version: file:vendor/xernerx-styles-0.1.0.tgz(tailwindcss@4.3.5)
       framer-motion:
         specifier: ^14.14.0
         version: 14.14.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -1262,8 +1262,9 @@ packages:
   '@vitest/utils@3.2.7':
     resolution: {integrity: sha512-x6BDOd7dyo3PFLY3I9/HJ25X/6OurhGXk2/B9gOZNPF7XDVjeBK4k01lQE5uvDpbuheErh91qYuE1E2OEjK3Rw==}
 
-  '@xernerx/react-components@file:../../packages/react-components':
-    resolution: {directory: ../../packages/react-components, type: directory}
+  '@xernerx/react-components@file:vendor/xernerx-react-components-0.1.0.tgz':
+    resolution: {integrity: sha512-/n4IN66FOvglv75JLbThs3auRPBkMt3NEcGERfNEtw55Hqb5Aguq+SOi4e0NWM2N9+zmfgDt3OFgaTN3r80cHw==, tarball: file:vendor/xernerx-react-components-0.1.0.tgz}
+    version: 0.1.0
     engines: {node: '>=24'}
     peerDependencies:
       lucide-react: '>=0.500.0'
@@ -1277,24 +1278,27 @@ packages:
       react-syntax-highlighter:
         optional: true
 
-  '@xernerx/react-providers@file:../../packages/react-providers':
-    resolution: {directory: ../../packages/react-providers, type: directory}
+  '@xernerx/react-providers@file:vendor/xernerx-react-providers-0.1.0.tgz':
+    resolution: {integrity: sha512-KIMycSba/HkXb/tPq2+EJ4AGtqD5x9DyC98udDQ14ZGlrKuBbbwg+MHsQS8MYeGpMZgx60Hc7e4VNsKzIdnztQ==, tarball: file:vendor/xernerx-react-providers-0.1.0.tgz}
+    version: 0.1.0
     engines: {node: '>=24'}
     peerDependencies:
       lucide-react: '>=0.500.0'
       react: '>=19'
       react-dom: '>=19'
 
-  '@xernerx/react-ui@file:../../packages/react-ui':
-    resolution: {directory: ../../packages/react-ui, type: directory}
+  '@xernerx/react-ui@file:vendor/xernerx-react-ui-0.1.0.tgz':
+    resolution: {integrity: sha512-27F2iITzCcxQD7SjAyY4QuJYWBB4lQmErERVgANTqpoSuPWxglWdHc1Bmjl75Coogfu+bpqclh+lYyA+UL1mRw==, tarball: file:vendor/xernerx-react-ui-0.1.0.tgz}
+    version: 0.1.0
     engines: {node: '>=24'}
     peerDependencies:
       lucide-react: '>=0.500.0'
       react: '>=19'
       react-dom: '>=19'
 
-  '@xernerx/styles@file:../../packages/styles':
-    resolution: {directory: ../../packages/styles, type: directory}
+  '@xernerx/styles@file:vendor/xernerx-styles-0.1.0.tgz':
+    resolution: {integrity: sha512-jopiJIx/fuUSRhYqxn6Z4ruICIHyjy5f05FR1QxRWO0pV0xglPnR+HxMnV0UTz28J+DtsWc8YHPigjpNU6t2cQ==, tarball: file:vendor/xernerx-styles-0.1.0.tgz}
+    version: 0.1.0
     engines: {node: '>=24'}
     peerDependencies:
       tailwindcss: ^4.0.0
@@ -3175,10 +3179,10 @@ snapshots:
       loupe: 3.2.1
       tinyrainbow: 2.0.0
 
-  '@xernerx/react-components@file:../../packages/react-components(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react-syntax-highlighter@16.1.2(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)':
+  '@xernerx/react-components@file:vendor/xernerx-react-components-0.1.0.tgz(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react-syntax-highlighter@16.1.2(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)':
     dependencies:
-      '@xernerx/react-providers': file:../../packages/react-providers(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
-      '@xernerx/react-ui': file:../../packages/react-ui(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
+      '@xernerx/react-providers': file:vendor/xernerx-react-providers-0.1.0.tgz(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
+      '@xernerx/react-ui': file:vendor/xernerx-react-ui-0.1.0.tgz(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
       lucide-react: 0.511.0(react@19.3.1)
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
@@ -3188,9 +3192,9 @@ snapshots:
       - remix
       - tailwindcss
 
-  '@xernerx/react-providers@file:../../packages/react-providers(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)':
+  '@xernerx/react-providers@file:vendor/xernerx-react-providers-0.1.0.tgz(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)':
     dependencies:
-      '@xernerx/styles': file:../../packages/styles(tailwindcss@4.3.5)
+      '@xernerx/styles': file:vendor/xernerx-styles-0.1.0.tgz(tailwindcss@4.3.5)
       framer-motion: 14.14.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       lucide-react: 0.511.0(react@19.3.1)
       react: 19.3.1
@@ -3200,9 +3204,9 @@ snapshots:
       - remix
       - tailwindcss
 
-  '@xernerx/react-ui@file:../../packages/react-ui(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)':
+  '@xernerx/react-ui@file:vendor/xernerx-react-ui-0.1.0.tgz(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)':
     dependencies:
-      '@xernerx/react-providers': file:../../packages/react-providers(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
+      '@xernerx/react-providers': file:vendor/xernerx-react-providers-0.1.0.tgz(lucide-react@0.511.0(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
       framer-motion: 14.14.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       lucide-react: 0.511.0(react@19.3.1)
       react: 19.3.1
@@ -3211,7 +3215,7 @@ snapshots:
       - remix
       - tailwindcss
 
-  '@xernerx/styles@file:../../packages/styles(tailwindcss@4.3.5)':
+  '@xernerx/styles@file:vendor/xernerx-styles-0.1.0.tgz(tailwindcss@4.3.5)':
     optionalDependencies:
       tailwindcss: 4.3.5
 
