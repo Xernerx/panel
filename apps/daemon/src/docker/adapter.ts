@@ -32,7 +32,7 @@ export interface StreamHandle {
 export interface DockerAdapter {
 	getHostInfo(): Promise<DockerHostInfo>;
 	listContainers(all?: boolean): Promise<ContainerSummary[]>;
-	inspectContainer(id: string): Promise<Record<string, unknown>>;
+	inspectContainer(id: string, options?: { size?: boolean }): Promise<Record<string, unknown>>;
 	startContainer(id: string): Promise<void>;
 	stopContainer(id: string, timeoutSeconds?: number): Promise<void>;
 	restartContainer(id: string, timeoutSeconds?: number): Promise<void>;

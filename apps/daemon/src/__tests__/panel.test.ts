@@ -877,6 +877,28 @@ describe('Xernerx Panel Daemon', () => {
 		}
 		expect(panel.gitEngine.getService(dfSvc.id)?.configDirtySince).toBeNull();
 
+		// Per-service live metrics overlay endpoint
+		const svcMetricsRes = await panel.app.inject({
+			method: 'GET',
+			url: `/api/v1/services/${dfSvc.id}/metrics`,
+			headers: ownerHeaders,
+		});
+		expect(svcMetricsRes.statusCode).toBe(200);
+		const svcMetrics = (
+			svcMetricsRes.json() as {
+				metrics: {
+					serviceId: string;
+					runningContainers: number;
+					current: { cpuPercent: number; memUsedBytes: number; memPercent: number };
+					history: unknown[];
+				};
+			}
+		).metrics;
+		expect(svcMetrics.serviceId).toBe(dfSvc.id);
+		expect(svcMetrics.runningContainers).toBeGreaterThanOrEqual(1);
+		expect(svcMetrics.current.memUsedBytes).toBeGreaterThan(0);
+		expect(svcMetrics.history.length).toBeGreaterThanOrEqual(1);
+
 		// Phase 4: Archive upload/extract (.tar.gz), zip-slip block (403), and folder .tar.gz download
 		const buildMultipart = (filename: string, buf: Buffer) => {
 			const boundary = '----XernerxTestBoundary';

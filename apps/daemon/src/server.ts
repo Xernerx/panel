@@ -18,6 +18,7 @@ import { EnvVaultService } from './env/service.js';
 import { FileBrowserService } from './files/service.js';
 import { GitDeployEngine } from './git/engine.js';
 import { HostMetricsSampler } from './metrics/sampler.js';
+import { ServiceMetricsSampler } from './metrics/service-sampler.js';
 import { PanelUpdaterService } from './updater/service.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerCloudflareRoutes } from './routes/cloudflare.js';
@@ -85,6 +86,7 @@ export async function createPanelServer(options?: {
 	auth.setPulseProjectAccessChecker((username) => gitEngine.hasPulseUsernameAccess(username));
 	const fileService = new FileBrowserService(gitEngine, docker, config.mountRoots);
 	const metrics = new HostMetricsSampler(60);
+	const serviceMetrics = new ServiceMetricsSampler(docker, gitEngine, metrics);
 	const updater = new PanelUpdaterService(vault);
 	const headlessSupervisor = new PulseHeadlessSupervisor(config);
 	const pulseBridge = new PulseBridge({
@@ -113,6 +115,7 @@ export async function createPanelServer(options?: {
 	await registerResourceRoutes(app, auth, docker);
 	await registerProjectRoutes(app, auth, gitEngine, {
 		onSharesChanged: (usernames) => void pulseBridge.syncSharedUsers(usernames),
+		serviceMetrics,
 	});
 	await registerCloudflareRoutes(app, auth, cloudflare, gitEngine, pulseBridge);
 	await registerEnvRoutes(app, auth, envService, gitEngine);

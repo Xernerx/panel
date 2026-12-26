@@ -215,9 +215,10 @@ export class DockerodeAdapter implements DockerAdapter {
 		});
 	}
 
-	public async inspectContainer(id: string): Promise<Record<string, unknown>> {
-		const inspected = await this.docker.getContainer(id).inspect();
-		return inspected as unknown as Record<string, unknown>;
+	public async inspectContainer(id: string, options?: { size?: boolean }): Promise<Record<string, unknown>> {
+		const container = this.docker.getContainer(id);
+		const inspected = options?.size ? await (container.inspect as unknown as (opts: { size: boolean }) => Promise<unknown>)({ size: true }) : await container.inspect();
+		return inspected as Record<string, unknown>;
 	}
 
 	public async startContainer(id: string): Promise<void> {

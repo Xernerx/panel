@@ -3,12 +3,13 @@ import { z } from 'zod';
 import { CreatePanelProjectInputSchema, CreateProjectServiceInputSchema, UpdatePanelProjectInputSchema, UpdateProjectServiceInputSchema } from '@xernerx/panel-shared';
 import type { PanelAuthService } from '../auth/service.js';
 import type { GitDeployEngine } from '../git/engine.js';
+import type { ServiceMetricsSampler } from '../metrics/service-sampler.js';
 
 export async function registerProjectRoutes(
 	app: FastifyInstance,
 	auth: PanelAuthService,
 	gitEngine: GitDeployEngine,
-	hooks?: { onSharesChanged?: (sharedPulseUsernames: string[]) => void }
+	hooks?: { onSharesChanged?: (sharedPulseUsernames: string[]) => void; serviceMetrics?: ServiceMetricsSampler }
 ): Promise<void> {
 	// -------------------------------------------------------------------------
 	// Projects (top-level groups with shared Docker networks)
@@ -119,6 +120,19 @@ export async function registerProjectRoutes(
 		const deployments = gitEngine.listDeployments({ serviceId });
 		const containers = await gitEngine.getServiceContainers(serviceId);
 		return { service, project, deployments, containers };
+	});
+
+	app.get('/api/v1/services/:serviceId/metrics', async (req, reply) => {
+		const user = await auth.requireAuth(req, reply);
+		if (!user) return;
+		const { serviceId } = req.params as { serviceId: string };
+		const access = gitEngine.canUserAccessService(user, serviceId);
+		if (!access.found) return reply.code(404).send({ error: 'Service not found' });
+		if (!access.allowed) return reply.code(403).send({ error: 'No access to this project' });
+		if (!hooks?.serviceMetrics) return reply.code(503).send({ error: 'Service metrics unavailable' });
+		const metrics = await hooks.serviceMetrics.sampleService(serviceId);
+		if (!metrics) return reply.code(404).send({ error: 'Service not found' });
+		return { metrics };
 	});
 
 	app.patch('/api/v1/services/:serviceId', async (req, reply) => {

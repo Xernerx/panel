@@ -188,16 +188,24 @@ function parseVolumesInput(raw: string) {
 		.filter((v): v is { source: string; target: string; readOnly: boolean } => Boolean(v));
 }
 
+export interface SelectedServiceContext {
+	serviceId: string;
+	serviceName: string;
+	projectName: string;
+}
+
 export function ProjectsSection({
 	canOpenServerSettings,
 	onOpenServerSettings,
 	notify,
 	onSelectedChange,
+	onSelectedServiceChange,
 }: {
 	canOpenServerSettings?: boolean;
 	onOpenServerSettings?: () => void;
 	notify: (type: 'ok' | 'err', text: string) => void;
 	onSelectedChange?: (selected: boolean) => void;
+	onSelectedServiceChange?: (selected: SelectedServiceContext | null) => void;
 }) {
 	const [projects, setProjects] = useState<PanelProject[]>([]);
 	const [services, setServices] = useState<ProjectService[]>([]);
@@ -323,6 +331,19 @@ export function ProjectsSection({
 	const selectedService = services.find((s) => s.id === selectedServiceId) || null;
 	const selectedServiceProject = selectedService ? projects.find((p) => p.id === selectedService.projectId) || null : null;
 	const filesProject = filesProjectId ? projects.find((p) => p.id === filesProjectId) || null : null;
+
+	useEffect(() => {
+		if (!onSelectedServiceChange) return;
+		if (selectedService && selectedServiceProject) {
+			onSelectedServiceChange({
+				serviceId: selectedService.id,
+				serviceName: selectedService.name,
+				projectName: selectedServiceProject.name,
+			});
+		} else {
+			onSelectedServiceChange(null);
+		}
+	}, [selectedService?.id, selectedService?.name, selectedServiceProject?.name, onSelectedServiceChange]);
 
 	useEffect(() => {
 		if (!selectedService) return;
