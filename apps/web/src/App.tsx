@@ -323,16 +323,18 @@ export default function App() {
 	const canManageSettings = Boolean(currentUser && (currentUser.role === 'owner' || currentUser.permissions.manageSettings));
 
 	const mainContent = (
-		<div className="mx-auto w-full max-w-(--page-width) space-y-5">
+		<div className="mx-auto flex h-full min-h-0 w-full max-w-(--page-width) flex-1 flex-col gap-5">
 			{tab === 'settings' && (canManageSettings || canManageUsers) ? (
-				<SettingsSection
-					currentUser={currentUser}
-					canManageUsers={canManageUsers}
-					canManageSettings={canManageSettings}
-					onBack={() => setTab('overview')}
-					notify={notify}
-					onStatusChange={() => void loadSystemInfo()}
-				/>
+				<div className="pb-6">
+					<SettingsSection
+						currentUser={currentUser}
+						canManageUsers={canManageUsers}
+						canManageSettings={canManageSettings}
+						onBack={() => setTab('overview')}
+						notify={notify}
+						onStatusChange={() => void loadSystemInfo()}
+					/>
+				</div>
 			) : (
 				<OverviewSection sysInfo={sysInfo} canOpenSettings={canManageSettings || canManageUsers} onOpenSettings={() => setTab('settings')} notify={notify} />
 			)}
@@ -341,7 +343,7 @@ export default function App() {
 
 	if (isEmbed) {
 		return (
-			<div className="h-full w-full overflow-y-auto overflow-x-hidden bg-transparent" style={{ padding: 'var(--ui-gap)' }}>
+			<div className="flex h-full w-full flex-col overflow-y-auto overflow-x-hidden bg-transparent" style={{ padding: 'var(--ui-gap)' }}>
 				<SystemThemeSync />
 				{mainContent}
 				<ToastBanner toast={toast} />
@@ -511,7 +513,7 @@ export default function App() {
 
 				{/* Xernerx Suite Inset Rounded Body Viewport */}
 				<div className="relative h-full min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-y-contain rounded-tl-2xl shadow-inner" style={suiteBodyStyle}>
-					<main className="relative z-10" style={{ padding: 'var(--ui-gap)' }}>
+					<main className="relative z-10 flex h-full min-h-0 flex-col" style={{ padding: 'var(--ui-gap)' }}>
 						{mainContent}
 					</main>
 				</div>

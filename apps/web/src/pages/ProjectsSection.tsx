@@ -1007,8 +1007,8 @@ export function ProjectsSection({
 		const hasQuickLinks = (selectedService.domains && selectedService.domains.some((d) => d.enabled)) || selectedService.ports.length > 0;
 
 		return (
-			<div className="space-y-5">
-				<div className="rounded-3xl border border-(--border)/12 bg-(--foreground)/65 px-4 py-3 shadow-sm backdrop-blur-md space-y-2.5">
+			<div className={detailTab === 'overview' ? 'flex min-h-0 flex-1 flex-col gap-5' : 'space-y-5 pb-6'}>
+				<div className="shrink-0 rounded-3xl border border-(--border)/12 bg-(--foreground)/65 px-4 py-3 shadow-sm backdrop-blur-md space-y-2.5">
 					<div className="flex flex-wrap items-center justify-between gap-3">
 						<div className="flex flex-wrap items-center gap-2 min-w-0">
 							<button
@@ -1075,40 +1075,56 @@ export function ProjectsSection({
 							)}
 						</div>
 
-						<div className="flex flex-wrap items-center gap-2.5 text-[11px] text-(--text-muted) font-mono">
-							<span className="inline-flex items-center gap-1 text-(--accent)">
-								<Network className="h-3 w-3" /> {selectedService.networkAlias} · {selectedServiceProject.networkName}
-							</span>
-							{selectedService.kind === 'git' ? (
-								<>
-									<span className="inline-flex items-center gap-1">
-										<GitBranch className="h-3 w-3" /> {selectedService.branch}
-									</span>
-									{selectedService.lastCommitSha && (
-										<span className="inline-flex items-center gap-1">
-											<GitCommitHorizontal className="h-3 w-3" /> {selectedService.lastCommitSha}
-										</span>
+						{hasQuickLinks && (
+							<div className="flex flex-wrap items-center gap-1.5">
+								{(selectedService.domains || [])
+									.filter((d) => d.enabled)
+									.map((d) =>
+										d.mode === 'dns' ? (
+											<button
+												key={d.id}
+												type="button"
+												onClick={() => {
+													const addr = d.srv ? d.hostname : `${d.hostname}:${d.hostPort || d.containerPort}`;
+													void navigator.clipboard.writeText(addr);
+													notify('ok', `Copied ${addr}`);
+												}}
+												className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-(--border)/20 bg-(--background)/55 px-3 font-mono text-[11px] font-medium text-(--text) transition hover:border-(--accent)/45 hover:text-(--accent)"
+												title="Direct DNS (click to copy)"
+											>
+												<Network className="h-3 w-3 text-(--accent)" /> {d.srv ? d.hostname : `${d.hostname}:${d.hostPort || d.containerPort}`}
+												<Copy className="h-2.5 w-2.5 opacity-60" />
+											</button>
+										) : (
+											<a
+												key={d.id}
+												href={`https://${d.hostname}${d.pathPrefix || ''}`}
+												target="_blank"
+												rel="noreferrer"
+												className="inline-flex h-8 items-center gap-1.5 rounded-full border border-(--accent)/30 bg-(--accent)/10 px-3 font-mono text-[11px] font-medium text-(--accent) transition hover:bg-(--accent)/20"
+											>
+												<Globe className="h-3 w-3" /> {d.hostname}
+												<ExternalLink className="h-2.5 w-2.5 opacity-70" />
+											</a>
+										)
 									)}
-								</>
-							) : selectedService.kind === 'dockerfile' ? (
-								<span className="inline-flex items-center gap-1">
-									<FileCode2 className="h-3 w-3" /> Inline Dockerfile
-								</span>
-							) : selectedService.kind === 'compose' ? (
-								<span className="inline-flex items-center gap-1">
-									<FileCode2 className="h-3 w-3" /> Inline Compose
-								</span>
-							) : selectedService.kind === 'folder' ? (
-								<span className="inline-flex items-center gap-1">
-									<FolderOpen className="h-3 w-3" /> Workspace Folder
-								</span>
-							) : (
-								<span className="truncate max-w-[220px]">{selectedService.image}</span>
-							)}
-						</div>
+								{selectedService.ports.map((p) => (
+									<a
+										key={`${p.hostPort}:${p.containerPort}/${p.protocol}`}
+										href={`http://${window.location.hostname}:${p.hostPort}`}
+										target="_blank"
+										rel="noreferrer"
+										className="inline-flex h-8 items-center gap-1 rounded-full border border-(--border)/15 bg-(--background)/55 px-3 font-mono text-[11px] text-(--text-muted) transition hover:border-(--accent)/40 hover:text-(--text)"
+									>
+										:{p.hostPort}→{p.containerPort}
+										<ExternalLink className="h-2.5 w-2.5 opacity-60" />
+									</a>
+								))}
+							</div>
+						)}
 					</div>
 
-					{(latestDeployment || hasQuickLinks) && (
+					{(latestDeployment || primaryContainer) && (
 						<div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-(--border)/10 pt-2 text-xs">
 							{latestDeployment ? (
 								<div className="flex flex-wrap items-center gap-2.5 min-w-0">
@@ -1129,62 +1145,17 @@ export function ProjectsSection({
 								<div />
 							)}
 
-							<div className="flex flex-wrap items-center gap-1.5">
-								{primaryContainer && (
-									<span className="font-mono text-[11px] text-(--text-muted) mr-1 hidden lg:inline">
-										{primaryContainer.name} · {primaryContainer.status}
-									</span>
-								)}
-								{(selectedService.domains || [])
-									.filter((d) => d.enabled)
-									.map((d) =>
-										d.mode === 'dns' ? (
-											<button
-												key={d.id}
-												type="button"
-												onClick={() => {
-													const addr = d.srv ? d.hostname : `${d.hostname}:${d.hostPort || d.containerPort}`;
-													void navigator.clipboard.writeText(addr);
-													notify('ok', `Copied ${addr}`);
-												}}
-												className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-(--border)/20 bg-(--background)/55 px-2.5 py-0.5 font-mono text-[11px] font-medium text-(--text) transition hover:border-(--accent)/45 hover:text-(--accent)"
-												title="Direct DNS (click to copy)"
-											>
-												<Network className="h-3 w-3 text-(--accent)" /> {d.srv ? d.hostname : `${d.hostname}:${d.hostPort || d.containerPort}`}
-												<Copy className="h-2.5 w-2.5 opacity-60" />
-											</button>
-										) : (
-											<a
-												key={d.id}
-												href={`https://${d.hostname}${d.pathPrefix || ''}`}
-												target="_blank"
-												rel="noreferrer"
-												className="inline-flex items-center gap-1 rounded-full border border-(--accent)/30 bg-(--accent)/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-(--accent) transition hover:bg-(--accent)/20"
-											>
-												<Globe className="h-3 w-3" /> {d.hostname}
-												<ExternalLink className="h-2.5 w-2.5 opacity-70" />
-											</a>
-										)
-									)}
-								{selectedService.ports.map((p) => (
-									<a
-										key={`${p.hostPort}:${p.containerPort}/${p.protocol}`}
-										href={`http://${window.location.hostname}:${p.hostPort}`}
-										target="_blank"
-										rel="noreferrer"
-										className="inline-flex items-center gap-1 rounded-full border border-(--border)/15 bg-(--background)/55 px-2.5 py-0.5 font-mono text-[11px] text-(--text-muted) transition hover:border-(--accent)/40 hover:text-(--text)"
-									>
-										:{p.hostPort}→{p.containerPort}
-										<ExternalLink className="h-2.5 w-2.5 opacity-60" />
-									</a>
-								))}
-							</div>
+							{primaryContainer && (
+								<span className="font-mono text-[11px] text-(--text-muted)">
+									{primaryContainer.name} · {primaryContainer.status}
+								</span>
+							)}
 						</div>
 					)}
 				</div>
 
 				{/* Underline tabs */}
-				<div className="flex flex-wrap gap-5 border-b border-(--border)/12">
+				<div className="shrink-0 flex flex-wrap gap-5 border-b border-(--border)/12">
 					{(
 						[
 							{ id: 'overview', label: 'Overview', icon: Terminal },
@@ -1215,13 +1186,13 @@ export function ProjectsSection({
 				</div>
 
 				{detailTab === 'overview' && (
-					<div className="space-y-3">
+					<div className="flex min-h-0 flex-1 flex-col gap-3">
 						{(() => {
 							const dbTpl = getDatabaseTemplate(selectedService.preset);
 							if (!dbTpl) return null;
 							const endpoint = `${selectedService.networkAlias}:${dbTpl.internalPort}`;
 							return (
-								<div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-(--border)/12 bg-(--foreground)/55 px-4 py-2.5 text-xs backdrop-blur-md">
+								<div className="shrink-0 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-(--border)/12 bg-(--foreground)/55 px-4 py-2.5 text-xs backdrop-blur-md">
 									<div className="flex flex-wrap items-center gap-3 min-w-0">
 										<span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-semibold ${dbTpl.accentClass}`}>
 											<Database className="h-3 w-3" /> {dbTpl.label}
@@ -1255,105 +1226,107 @@ export function ProjectsSection({
 								</div>
 							);
 						})()}
-						{/* Smart Process Logs | Deployment Logs switcher */}
-						<div className="flex flex-wrap items-center justify-between gap-2">
-							<div className="inline-flex items-center rounded-full border border-(--border)/15 bg-(--foreground)/55 p-1 backdrop-blur-md">
-								<button
-									type="button"
-									disabled={!primaryContainer}
-									onClick={() => setOverviewLogTab('process')}
-									title={primaryContainer ? `Stream stdout/stderr from ${primaryContainer.name}` : 'Deploy this service first to view process logs'}
-									className={`inline-flex items-center gap-2 rounded-full px-3.5 py-1 text-xs font-semibold transition ${
-										!primaryContainer
-											? 'cursor-not-allowed opacity-45 text-(--text-muted)'
-											: overviewLogTab === 'process'
-												? 'cursor-pointer bg-(--accent) text-white shadow-sm'
-												: 'cursor-pointer text-(--text-muted) hover:text-(--text)'
-									}`}
-								>
-									<Terminal className="h-3.5 w-3.5" />
-									Process Logs
-								</button>
-								<button
-									type="button"
-									disabled={!activeDeployId && deployments.length === 0}
-									onClick={() => {
-										watchingLiveDeployIdRef.current = null;
-										if (!activeDeployId && deployments[0]) setActiveDeployId(deployments[0].id);
-										setOverviewLogTab('deployment');
-									}}
-									className={`inline-flex items-center gap-2 rounded-full px-3.5 py-1 text-xs font-semibold transition ${
-										!activeDeployId && deployments.length === 0
-											? 'cursor-not-allowed opacity-45 text-(--text-muted)'
-											: overviewLogTab === 'deployment'
-												? 'cursor-pointer bg-(--accent) text-white shadow-sm'
-												: 'cursor-pointer text-(--text-muted) hover:text-(--text)'
-									}`}
-								>
-									<Rocket className="h-3.5 w-3.5" />
-									Deployment Logs
-								</button>
-							</div>
-							{overviewLogTab === 'deployment' && deployments.length > 1 && (
-								<button
-									type="button"
-									onClick={() => setDetailTab('deployments')}
-									className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-(--text-muted) transition hover:text-(--accent)"
-								>
-									All {deployments.length} deployments <ChevronRight className="h-3.5 w-3.5" />
-								</button>
-							)}
-						</div>
-
-						{overviewLogTab === 'process' && primaryContainer ? (
-							<LiveLogViewer
-								wsPath={`/ws/containers/${primaryContainer.id}/logs?tail=250`}
-								title={selectedService.name}
-								scope="PROCESS"
-								subtitle={primaryContainer.shortId}
-								containerState={primaryContainer.state}
-								reconnectKey={logReconnectKey}
-								emptyText={
-									primaryContainer.state === 'running'
-										? 'Listening for stdout / stderr from container...'
-										: 'Container has not emitted any output yet.'
-								}
-								onStreamDone={() => void loadServiceDetail(selectedService.id, { silent: true })}
-								onStreamError={() => void loadServiceDetail(selectedService.id, { silent: true })}
-							/>
-						) : activeDeployId || latestDeployment ? (
-							<LiveLogViewer
-								wsPath={`/ws/deployments/${activeDeployId || latestDeployment!.id}/logs`}
-								title={selectedService.name}
-								scope="DEPLOY"
-								subtitle={`deploy/${(activeDeployId || latestDeployment!.id).slice(0, 8)}`}
-								emptyText="Waiting for deployment output..."
-								onStreamDone={async (payload) => {
-									const currentId = activeDeployId || latestDeployment?.id || null;
-									const wasWatchingLive = watchingLiveDeployIdRef.current !== null && watchingLiveDeployIdRef.current === currentId;
-									if (wasWatchingLive) {
-										watchingLiveDeployIdRef.current = null;
-									}
-									const refreshed = await loadServiceDetail(selectedService.id);
-									if (wasWatchingLive && payload?.deployment?.status === 'running' && refreshed && refreshed.containers.length > 0) {
-										setOverviewLogTab('process');
-										setLogReconnectKey((k) => k + 1);
-									}
-								}}
-							/>
-						) : (
-							<div className="rounded-2xl border border-(--border)/15 bg-(--foreground)/35 py-14 px-6 text-center space-y-3">
-								<div className="text-sm font-semibold text-(--text)">No deployments yet</div>
-								<p className="text-xs text-(--text-muted) max-w-md mx-auto">
-									Deploy this service to stream live build &amp; process logs right here.
-								</p>
-								<div className="pt-1">
-									<Button size="sm" onClick={() => void handleDeployService(selectedService.id)}>
-										<Rocket className="h-3.5 w-3.5" /> Deploy Now
-									</Button>
+						{(() => {
+							const logModeSwitcher = (
+								<div className="inline-flex items-center rounded-full border border-white/10 bg-white/[0.05] p-0.5 font-sans">
+									<button
+										type="button"
+										disabled={!primaryContainer}
+										onClick={() => setOverviewLogTab('process')}
+										title={primaryContainer ? `Stream stdout/stderr from ${primaryContainer.name}` : 'Deploy this service first to view process logs'}
+										className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
+											!primaryContainer
+												? 'cursor-not-allowed opacity-40 text-zinc-500'
+												: overviewLogTab === 'process'
+													? 'cursor-pointer bg-(--accent) text-white shadow-sm'
+													: 'cursor-pointer text-zinc-400 hover:text-zinc-100'
+										}`}
+									>
+										<Terminal className="h-3 w-3" />
+										Process
+									</button>
+									<button
+										type="button"
+										disabled={!activeDeployId && deployments.length === 0}
+										onClick={() => {
+											watchingLiveDeployIdRef.current = null;
+											if (!activeDeployId && deployments[0]) setActiveDeployId(deployments[0].id);
+											setOverviewLogTab('deployment');
+										}}
+										className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
+											!activeDeployId && deployments.length === 0
+												? 'cursor-not-allowed opacity-40 text-zinc-500'
+												: overviewLogTab === 'deployment'
+													? 'cursor-pointer bg-(--accent) text-white shadow-sm'
+													: 'cursor-pointer text-zinc-400 hover:text-zinc-100'
+										}`}
+									>
+										<Rocket className="h-3 w-3" />
+										Deploy
+									</button>
 								</div>
-							</div>
-						)}
+							);
+
+							if (overviewLogTab === 'process' && primaryContainer) {
+								return (
+									<LiveLogViewer
+										wsPath={`/ws/containers/${primaryContainer.id}/logs?tail=250`}
+										title={selectedService.name}
+										scope="PROCESS"
+										subtitle={primaryContainer.shortId}
+										containerState={primaryContainer.state}
+										reconnectKey={logReconnectKey}
+										headerSlot={logModeSwitcher}
+										emptyText={
+											primaryContainer.state === 'running'
+												? 'Listening for stdout / stderr from container...'
+												: 'Container has not emitted any output yet.'
+										}
+										onStreamDone={() => void loadServiceDetail(selectedService.id, { silent: true })}
+										onStreamError={() => void loadServiceDetail(selectedService.id, { silent: true })}
+									/>
+								);
+							}
+
+							if (activeDeployId || latestDeployment) {
+								return (
+									<LiveLogViewer
+										wsPath={`/ws/deployments/${activeDeployId || latestDeployment!.id}/logs`}
+										title={selectedService.name}
+										scope="DEPLOY"
+										subtitle={`deploy/${(activeDeployId || latestDeployment!.id).slice(0, 8)}`}
+										headerSlot={logModeSwitcher}
+										emptyText="Waiting for deployment output..."
+										onStreamDone={async (payload) => {
+											const currentId = activeDeployId || latestDeployment?.id || null;
+											const wasWatchingLive = watchingLiveDeployIdRef.current !== null && watchingLiveDeployIdRef.current === currentId;
+											if (wasWatchingLive) {
+												watchingLiveDeployIdRef.current = null;
+											}
+											const refreshed = await loadServiceDetail(selectedService.id);
+											if (wasWatchingLive && payload?.deployment?.status === 'running' && refreshed && refreshed.containers.length > 0) {
+												setOverviewLogTab('process');
+												setLogReconnectKey((k) => k + 1);
+											}
+										}}
+									/>
+								);
+							}
+
+							return (
+								<div className="rounded-3xl border border-(--border)/12 bg-(--foreground)/55 py-16 px-6 text-center space-y-3 backdrop-blur-md">
+									<div className="text-sm font-semibold text-(--text)">No deployments yet</div>
+									<p className="text-xs text-(--text-muted) max-w-md mx-auto">
+										Deploy this service to stream live build &amp; process logs right here.
+									</p>
+									<div className="pt-1">
+										<Button size="sm" className="rounded-full" onClick={() => void handleDeployService(selectedService.id)}>
+											<Rocket className="h-3.5 w-3.5" /> Deploy Now
+										</Button>
+									</div>
+								</div>
+							);
+						})()}
 					</div>
 				)}
 

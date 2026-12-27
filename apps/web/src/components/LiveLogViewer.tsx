@@ -180,6 +180,7 @@ export function LiveLogViewer({
 	reconnectKey = 0,
 	emptyText,
 	containerState,
+	headerSlot,
 	onStreamDone,
 	onStreamError,
 }: {
@@ -191,6 +192,7 @@ export function LiveLogViewer({
 	reconnectKey?: number;
 	emptyText?: string;
 	containerState?: string;
+	headerSlot?: React.ReactNode;
 	onStreamDone?: (payload?: StreamDonePayload) => void;
 	onStreamError?: (error: string) => void;
 }) {
@@ -205,6 +207,8 @@ export function LiveLogViewer({
 	const [showTimestamps, setShowTimestamps] = useState(true);
 	const [filter, setFilter] = useState('');
 	const [copied, setCopied] = useState(false);
+	const [copiedKey, setCopiedKey] = useState<string | null>(null);
+	const copiedTimerRef = useRef<number | null>(null);
 	const [manualReconnect, setManualReconnect] = useState(0);
 	const [spinnerFrame, setSpinnerFrame] = useState(0);
 	const containerRef = useRef<HTMLDivElement | null>(null);
@@ -332,6 +336,23 @@ export function LiveLogViewer({
 	const brandTitle = useMemo(() => title.trim().toUpperCase() || 'XERNERX', [title]);
 	const scopeLabel = useMemo(() => scope.trim().toUpperCase(), [scope]);
 
+	const copySnippet = async (key: string, text: string) => {
+		try {
+			await navigator.clipboard.writeText(stripAnsi(text));
+			setCopiedKey(key);
+			if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+			copiedTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1400);
+		} catch {
+			// clipboard unavailable
+		}
+	};
+
+	useEffect(() => {
+		return () => {
+			if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+		};
+	}, []);
+
 	const copyLogs = async () => {
 		const content = filtered.map((l) => `${formatClockTime(l.timestamp)} | ${stripAnsi(l.line)}`).join('\n');
 		try {
@@ -355,20 +376,26 @@ export function LiveLogViewer({
 	};
 
 	return (
-		<div className="flex flex-col rounded-2xl border border-[#e879f9]/20 bg-[#09090f] shadow-[0_12px_36px_rgba(9,9,15,0.22)] overflow-hidden">
+		<div className="flex min-h-[260px] flex-1 flex-col rounded-2xl border border-[#e879f9]/20 bg-[#09090f] shadow-[0_12px_36px_rgba(9,9,15,0.22)] overflow-hidden">
 			{/* @xernerx/terminal header chrome */}
-			<div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-white/10 bg-white/[0.025]">
-				<div className="flex items-center gap-2 min-w-0 font-mono text-xs">
+			<div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-white/10 bg-white/[0.025]">
+				<div className="flex flex-wrap items-center gap-2.5 min-w-0 font-mono text-xs">
 					{connected ? (
 						<span className="text-[#22d3ee] font-bold w-3 text-center select-none">{SPINNER_FRAMES[spinnerFrame]}</span>
 					) : (
 						<span className={`h-2 w-2 rounded-full shrink-0 ${streamEnded && lines.length > 0 ? 'bg-emerald-400/75' : 'bg-zinc-600'}`} />
 					)}
-					<span className="font-bold text-[#e879f9] tracking-wide truncate">{brandTitle}</span>
-					{scopeLabel && (
+					{headerSlot ? (
+						headerSlot
+					) : (
 						<>
-							<span className="text-zinc-600 select-none">|</span>
-							<span className="text-[#22d3ee] font-semibold shrink-0">{scopeLabel}</span>
+							<span className="font-bold text-[#e879f9] tracking-wide truncate">{brandTitle}</span>
+							{scopeLabel && (
+								<>
+									<span className="text-zinc-600 select-none">|</span>
+									<span className="text-[#22d3ee] font-semibold shrink-0">{scopeLabel}</span>
+								</>
+							)}
 						</>
 					)}
 					{subtitle && (
@@ -458,7 +485,7 @@ export function LiveLogViewer({
 			</div>
 
 			{/* Terminal viewport — dense lines with continuous same-call vertical indicator rail */}
-			<div ref={containerRef} className="font-mono text-[12px] leading-[1.35] px-3 py-2.5 h-84 sm:h-[420px] overflow-auto select-text">
+			<div ref={containerRef} className="min-h-0 flex-1 font-mono text-[12px] leading-[1.35] px-3 py-2.5 overflow-auto select-text">
 				{grouped.length === 0 ? (
 					<div className="h-full flex flex-col items-center justify-center gap-3 text-zinc-500">
 						{/* Signature @xernerx/terminal rounded magenta box banner */}
@@ -488,40 +515,80 @@ export function LiveLogViewer({
 
 							if (group.isNativeTerminal) {
 								const first = group.items[0]!;
+								const rowKey = `${group.id}:0`;
+								const isCopied = copiedKey === rowKey;
 								return (
-									<div key={group.id} className="flex items-baseline gap-2 hover:bg-white/[0.03] px-1 rounded">
-										{showTimestamps && <span className="text-zinc-600 shrink-0 select-none text-[11px]">{formatClockTime(first.timestamp)}</span>}
-										<AnsiMessage text={first.line} fallbackClass={meta.fallbackTextClass} />
+									<div key={group.id} className="group/line flex items-start justify-between gap-2 hover:bg-white/[0.03] px-1 rounded">
+										<div className="flex items-baseline gap-2 min-w-0 flex-1">
+											{showTimestamps && <span className="text-zinc-600 shrink-0 select-none text-[11px]">{formatClockTime(first.timestamp)}</span>}
+											<AnsiMessage text={first.line} fallbackClass={meta.fallbackTextClass} />
+										</div>
+										<button
+											type="button"
+											onClick={() => void copySnippet(rowKey, first.line)}
+											title="Copy line"
+											aria-label="Copy line"
+											className={`shrink-0 select-none cursor-pointer rounded p-0.5 transition ${
+												isCopied
+													? 'opacity-100 text-emerald-400'
+													: 'opacity-0 group-hover/line:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:bg-white/10 hover:text-zinc-200'
+											}`}
+										>
+											{isCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+										</button>
 									</div>
 								);
 							}
 
+							const blockKey = `${group.id}:block`;
+							const isBlockCopied = copiedKey === blockKey;
+							const singleKey = `${group.id}:0`;
+							const isSingleCopied = copiedKey === singleKey;
+
 							return (
 								<div
 									key={group.id}
-									className={`flex items-stretch gap-1.5 px-1 rounded ${isMultiLine ? 'my-1' : 'hover:bg-white/[0.03]'}`}
+									className={`group/block flex items-stretch gap-1.5 px-1 rounded ${isMultiLine ? 'my-1' : 'group/line hover:bg-white/[0.03]'}`}
 								>
 									{/* Left: @xernerx/terminal symbol + prefix (shown once per call) */}
-									<div className="shrink-0 select-none whitespace-nowrap flex items-start gap-1.5">
-										<span className={`${meta.symbolClass} w-3.5 text-center`}>{meta.symbol}</span>
-										{showPrefix && (
-											<span>
-												<span className="font-bold text-[#e879f9]">{brandTitle}</span>
-												{scopeLabel && (
-													<>
-														<span className="text-zinc-600"> | </span>
-														<span className="text-[#22d3ee]">{scopeLabel}</span>
-													</>
-												)}
-												{showTimestamps && (
-													<>
-														<span className="text-zinc-600"> | </span>
-														<span className="text-zinc-500">{formatClockTime(group.timestamp)}</span>
-													</>
-												)}
-											</span>
+									<div className="shrink-0 select-none whitespace-nowrap flex flex-col items-start">
+										<div className="flex items-start gap-1.5">
+											<span className={`${meta.symbolClass} w-3.5 text-center`}>{meta.symbol}</span>
+											{showPrefix && (
+												<span>
+													<span className="font-bold text-[#e879f9]">{brandTitle}</span>
+													{scopeLabel && (
+														<>
+															<span className="text-zinc-600"> | </span>
+															<span className="text-[#22d3ee]">{scopeLabel}</span>
+														</>
+													)}
+													{showTimestamps && (
+														<>
+															<span className="text-zinc-600"> | </span>
+															<span className="text-zinc-500">{formatClockTime(group.timestamp)}</span>
+														</>
+													)}
+												</span>
+											)}
+											{!showPrefix && showTimestamps && <span className="text-zinc-500">{formatClockTime(group.timestamp)}</span>}
+										</div>
+										{isMultiLine && (
+											<button
+												type="button"
+												onClick={() => void copySnippet(blockKey, group.items.map((it) => stripAnsi(it.line)).join('\n'))}
+												title={`Copy all ${group.items.length} lines in block`}
+												aria-label={`Copy all ${group.items.length} lines in block`}
+												className={`mt-1 ml-5 inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition ${
+													isBlockCopied
+														? 'opacity-100 bg-emerald-500/15 text-emerald-400'
+														: 'opacity-0 group-hover/block:opacity-100 focus-visible:opacity-100 bg-white/[0.05] text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
+												}`}
+											>
+												{isBlockCopied ? <Check className="h-2.5 w-2.5" /> : <Copy className="h-2.5 w-2.5" />}
+												<span>{isBlockCopied ? 'Copied' : `Copy ${group.items.length} lines`}</span>
+											</button>
 										)}
-										{!showPrefix && showTimestamps && <span className="text-zinc-500">{formatClockTime(group.timestamp)}</span>}
 									</div>
 
 									{/* Right: separator pipe for single-line, or continuous colored vertical rail for same-call multi-line output */}
@@ -537,17 +604,52 @@ export function LiveLogViewer({
 													lineSev === 'error' || group.severity === 'error'
 														? meta.fallbackTextClass
 														: SEVERITY_META[lineSev].fallbackTextClass;
+												const lineKey = `${group.id}:${idx}`;
+												const isLineCopied = copiedKey === lineKey;
 												return (
-													<div key={`${item.timestamp}-${idx}`} className="hover:bg-white/[0.04] rounded px-1 -mx-1">
-														<AnsiMessage text={item.line} fallbackClass={lineFallback} />
+													<div
+														key={`${item.timestamp}-${idx}`}
+														className="group/line flex items-start justify-between gap-2 hover:bg-white/[0.04] rounded px-1 -mx-1"
+													>
+														<div className="min-w-0 flex-1">
+															<AnsiMessage text={item.line} fallbackClass={lineFallback} />
+														</div>
+														<button
+															type="button"
+															onClick={() => void copySnippet(lineKey, item.line)}
+															title="Copy line"
+															aria-label="Copy line"
+															className={`shrink-0 select-none cursor-pointer rounded p-0.5 transition ${
+																isLineCopied
+																	? 'opacity-100 text-emerald-400'
+																	: 'opacity-0 group-hover/line:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:bg-white/10 hover:text-zinc-200'
+															}`}
+														>
+															{isLineCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+														</button>
 													</div>
 												);
 											})}
 										</div>
 									) : (
-										<div className="flex-1 min-w-0 flex items-baseline gap-1.5">
-											{(showPrefix || showTimestamps) && <span className="text-zinc-600 select-none shrink-0">|</span>}
-											<AnsiMessage text={group.items[0]!.line} fallbackClass={meta.fallbackTextClass} />
+										<div className="flex-1 min-w-0 flex items-start justify-between gap-2">
+											<div className="flex-1 min-w-0 flex items-baseline gap-1.5">
+												{(showPrefix || showTimestamps) && <span className="text-zinc-600 select-none shrink-0">|</span>}
+												<AnsiMessage text={group.items[0]!.line} fallbackClass={meta.fallbackTextClass} />
+											</div>
+											<button
+												type="button"
+												onClick={() => void copySnippet(singleKey, group.items[0]!.line)}
+												title="Copy line"
+												aria-label="Copy line"
+												className={`shrink-0 select-none cursor-pointer rounded p-0.5 transition ${
+													isSingleCopied
+														? 'opacity-100 text-emerald-400'
+														: 'opacity-0 group-hover/line:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:bg-white/10 hover:text-zinc-200'
+												}`}
+											>
+												{isSingleCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+											</button>
 										</div>
 									)}
 								</div>

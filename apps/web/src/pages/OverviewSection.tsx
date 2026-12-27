@@ -335,31 +335,15 @@ export function OverviewSection({
 	const hasServiceOverlay = Boolean(selectedService);
 
 	return (
-		<div className="space-y-6">
+		<div className="flex min-h-0 flex-1 flex-col gap-5">
 			{sysInfo && !sysInfo.docker.connected && (
-				<div className="rounded-2xl border border-[var(--accent-orange)]/35 bg-[var(--accent-orange)]/10 px-4 py-3 text-xs text-(--text)">
+				<div className="shrink-0 rounded-2xl border border-[var(--accent-orange)]/35 bg-[var(--accent-orange)]/10 px-4 py-3 text-xs text-(--text)">
 					<strong>Docker daemon not reachable:</strong> {sysInfo.docker.error}
 				</div>
 			)}
 
 			{/* Persistent 5-Column Live Telemetry Strip (with dual-layer circle + graph overlay for selected service) */}
-			<div className="border-b border-(--border)/12 pb-5">
-				{selectedService && (
-					<div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-(--text-muted)">
-						<div className="flex items-center gap-3">
-							<span className="inline-flex items-center gap-1.5">
-								<span className="h-2 w-2 rounded-full bg-(--text-muted)/60" />
-								Host Total
-							</span>
-							<span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: SERVICE_LAYER_COLOR }}>
-								<span className="h-2 w-2 rounded-full" style={{ backgroundColor: SERVICE_LAYER_COLOR }} />
-								{selectedService.projectName} / {selectedService.serviceName}
-								{serviceMetrics && serviceMetrics.runningContainers === 0 ? ' (stopped)' : ''}
-							</span>
-						</div>
-					</div>
-				)}
-
+			<div className="shrink-0 border-b border-(--border)/12 pb-5">
 				<div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 lg:divide-x divide-(--border)/10">
 					{/* CPU */}
 					<div className="py-2 lg:px-5 lg:first:pl-1 lg:last:pr-1 flex flex-col justify-between">
