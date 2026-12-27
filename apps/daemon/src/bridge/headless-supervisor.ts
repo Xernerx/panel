@@ -1,9 +1,24 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import type { PulseHeadlessStatus } from '@xernerx/panel-shared';
 import type { PanelDaemonConfig } from '../config.js';
+
+const execFileAsync = promisify(execFile);
+
+export interface PulseHeadlessUpdateStatus {
+	reachable: boolean;
+	version?: string;
+	localCommit?: string | null;
+	remoteCommit?: string | null;
+	updateAvailable: boolean;
+	canSelfUpdate: boolean;
+	updating: boolean;
+	lastMessage?: string;
+	lastError?: string;
+}
 
 interface RemoteHeadlessStatusPayload {
 	enrolled?: boolean;
@@ -33,6 +48,9 @@ export class PulseHeadlessSupervisor {
 	private stoppedByUser = false;
 	private restartTimer: ReturnType<typeof setTimeout> | null = null;
 	private startingPromise: Promise<void> | null = null;
+	private updating = false;
+	private lastUpdateMessage?: string;
+	private lastUpdateError?: string;
 
 	constructor(config: PanelDaemonConfig) {
 		this.config = config;
@@ -75,6 +93,7 @@ export class PulseHeadlessSupervisor {
 		candidates.push(path.resolve(thisDir, '../../../../../pulse'));
 		candidates.push(path.resolve(process.cwd(), '../pulse'));
 		candidates.push(path.join(this.config.dataDir, 'pulse-headless'));
+		candidates.push('/opt/xernerx-pulse', '/opt/pulse', '/opt/xernerx-pulse-headless');
 
 		for (const candidate of candidates) {
 			if (fs.existsSync(path.join(candidate, 'clients', 'headless', 'package.json'))) {
@@ -272,9 +291,198 @@ export class PulseHeadlessSupervisor {
 	}
 
 	public async restart(): Promise<void> {
+		if (!this.child && this.mode === 'external') {
+			const serviceName = process.env.PULSE_SYSTEMD_SERVICE || 'xernerx-pulse-headless';
+			try {
+				await execFileAsync('systemctl', ['restart', serviceName], { timeout: 15_000 });
+				this.pushLog(`Restarted systemd service ${serviceName}`);
+				return;
+			} catch {
+				// fall back to relay reconnect
+				try {
+					await fetch(`${this.getBaseUrl()}/api/reconnect`, { method: 'POST', signal: AbortSignal.timeout(4000) });
+					this.pushLog('Triggered Pulse Headless relay reconnect');
+				} catch {
+					// ignore
+				}
+			}
+			return;
+		}
 		this.stop();
 		await new Promise((r) => setTimeout(r, 400));
 		await this.start();
+	}
+
+	public async getUpdateStatus(): Promise<PulseHeadlessUpdateStatus> {
+		const baseUrl = this.getBaseUrl();
+		try {
+			const res = await fetch(`${baseUrl}/api/update/check`, {
+				signal: AbortSignal.timeout(10_000),
+			});
+			if (res.ok) {
+				const data = (await res.json()) as {
+					version?: string;
+					localCommit?: string | null;
+					remoteCommit?: string | null;
+					updateAvailable?: boolean;
+					canSelfUpdate?: boolean;
+				};
+				return {
+					reachable: true,
+					version: data.version,
+					localCommit: data.localCommit ?? null,
+					remoteCommit: data.remoteCommit ?? null,
+					updateAvailable: Boolean(data.updateAvailable),
+					canSelfUpdate: Boolean(data.canSelfUpdate || this.findExistingPulseRepo()),
+					updating: this.updating,
+					lastMessage: this.lastUpdateMessage,
+					lastError: this.lastUpdateError,
+				};
+			}
+		} catch {
+			// Fall back to local repo inspection below
+		}
+
+		const repoDir = this.findExistingPulseRepo();
+		const reachable = Boolean(await this.probeRemoteStatus());
+		let version: string | undefined;
+		let localCommit: string | null = null;
+		let remoteCommit: string | null = null;
+
+		if (repoDir) {
+			try {
+				const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'clients', 'headless', 'package.json'), 'utf8')) as { version?: string };
+				version = pkg.version;
+			} catch {}
+			try {
+				const { stdout } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: repoDir, timeout: 5000 });
+				localCommit = stdout.trim() || null;
+			} catch {}
+			try {
+				const { stdout } = await execFileAsync('git', ['ls-remote', 'origin', `refs/heads/${this.config.pulseRepoBranch}`], { cwd: repoDir, timeout: 8000 });
+				const sha = stdout.trim().split(/\s+/)[0];
+				if (sha) remoteCommit = sha.slice(0, 7);
+			} catch {}
+		}
+
+		return {
+			reachable,
+			version,
+			localCommit,
+			remoteCommit,
+			updateAvailable: Boolean(localCommit && remoteCommit && localCommit !== remoteCommit),
+			canSelfUpdate: Boolean(repoDir && fs.existsSync(path.join(repoDir, '.git'))),
+			updating: this.updating,
+			lastMessage: this.lastUpdateMessage,
+			lastError: this.lastUpdateError,
+		};
+	}
+
+	private async runLocalRepoFallbackUpdate(repoDir: string): Promise<{ fromCommit?: string | null; toCommit?: string | null }> {
+		const branch = this.config.pulseRepoBranch || 'main';
+		const fromCommit = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: repoDir, timeout: 5000 })
+			.then((r) => r.stdout.trim() || null)
+			.catch(() => null);
+
+		await this.runSubprocess('git', ['fetch', 'origin', branch], repoDir);
+		await this.runSubprocess('git', ['reset', '--hard', `origin/${branch}`], repoDir);
+
+		const pnpmCmd = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
+		try {
+			await this.runSubprocess(pnpmCmd, ['install', '--frozen-lockfile'], repoDir);
+		} catch {
+			await this.runSubprocess(pnpmCmd, ['install'], repoDir);
+		}
+
+		await this.runSubprocess(pnpmCmd, ['--filter', '@xernerx/pulse-shared', 'build'], repoDir);
+		await this.runSubprocess(pnpmCmd, ['--filter', '@xernerx/pulse-device-core', 'build'], repoDir);
+		await this.runSubprocess(pnpmCmd, ['--filter', '@xernerx/pulse-headless', 'build'], repoDir);
+
+		const toCommit = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: repoDir, timeout: 5000 })
+			.then((r) => r.stdout.trim() || null)
+			.catch(() => null);
+
+		await this.restart();
+		return { fromCommit, toCommit };
+	}
+
+	public triggerUpdate(): { ok: boolean; updating: boolean; message: string } {
+		if (this.updating) {
+			return { ok: true, updating: true, message: this.lastUpdateMessage || 'Pulse Headless update already in progress...' };
+		}
+
+		this.updating = true;
+		this.lastUpdateError = undefined;
+		this.lastUpdateMessage = 'Updating Pulse Headless and restarting...';
+		this.pushLog('Triggered remote Pulse Headless update via Panel...');
+
+		void (async () => {
+			const baseUrl = this.getBaseUrl();
+			try {
+				let handledByCompanion = false;
+				try {
+					const res = await fetch(`${baseUrl}/api/update`, {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify({}),
+						signal: AbortSignal.timeout(300_000),
+					});
+					if (res.ok) {
+						const data = (await res.json().catch(() => ({}))) as { fromCommit?: string | null; toCommit?: string | null };
+						handledByCompanion = true;
+						this.lastUpdateMessage =
+							data.fromCommit && data.toCommit && data.fromCommit !== data.toCommit
+								? `Updated Pulse Headless (${data.fromCommit} → ${data.toCommit}). Waiting for restart...`
+								: 'Pulse Headless rebuilt. Waiting for restart...';
+						this.pushLog(this.lastUpdateMessage);
+					} else if (res.status !== 404) {
+						const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+						throw new Error(errBody.error || `Companion update failed (HTTP ${res.status})`);
+					}
+				} catch (companionErr) {
+					// If companion dropped connection right after triggering restart, treat as in-flight; otherwise try local repo fallback
+					const repoDir = this.findExistingPulseRepo();
+					if (repoDir && fs.existsSync(path.join(repoDir, '.git'))) {
+						this.pushLog(`Companion HTTP update unavailable (${companionErr instanceof Error ? companionErr.message : String(companionErr)}); running local repo update in ${repoDir}...`);
+						const result = await this.runLocalRepoFallbackUpdate(repoDir);
+						handledByCompanion = true;
+						this.lastUpdateMessage =
+							result.fromCommit && result.toCommit && result.fromCommit !== result.toCommit
+								? `Updated Pulse Headless (${result.fromCommit} → ${result.toCommit})`
+								: 'Pulse Headless rebuilt & restarted';
+						this.pushLog(this.lastUpdateMessage);
+					} else {
+						throw companionErr;
+					}
+				}
+
+				if (!handledByCompanion) {
+					const repoDir = this.findExistingPulseRepo();
+					if (!repoDir || !fs.existsSync(path.join(repoDir, '.git'))) {
+						throw new Error('Pulse Headless self-update requires a git checkout (or a newer companion with /api/update).');
+					}
+					const result = await this.runLocalRepoFallbackUpdate(repoDir);
+					this.lastUpdateMessage =
+						result.fromCommit && result.toCommit && result.fromCommit !== result.toCommit
+							? `Updated Pulse Headless (${result.fromCommit} → ${result.toCommit})`
+							: 'Pulse Headless rebuilt & restarted';
+				}
+
+				// Wait briefly for :4050 to come back online after restart
+				const deadline = Date.now() + 25_000;
+				while (Date.now() < deadline) {
+					await new Promise((r) => setTimeout(r, 1500));
+					if (await this.probeRemoteStatus()) break;
+				}
+			} catch (err) {
+				this.lastUpdateError = err instanceof Error ? err.message : 'Pulse Headless update failed';
+				this.pushLog(`Update failed: ${this.lastUpdateError}`);
+			} finally {
+				this.updating = false;
+			}
+		})();
+
+		return { ok: true, updating: true, message: this.lastUpdateMessage };
 	}
 
 	public async getStatus(): Promise<PulseHeadlessStatus> {

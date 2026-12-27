@@ -163,6 +163,85 @@ export function SettingsSection({
 	const [applyingUpdate, setApplyingUpdate] = useState(false);
 	const [preUpdateBootId, setPreUpdateBootId] = useState<string | null>(null);
 
+	// Pulse Headless Companion self-update state
+	interface HeadlessUpdateStatusPayload {
+		reachable: boolean;
+		version?: string;
+		localCommit?: string | null;
+		remoteCommit?: string | null;
+		updateAvailable: boolean;
+		canSelfUpdate: boolean;
+		updating: boolean;
+		lastMessage?: string;
+		lastError?: string;
+	}
+	const [headlessUpdate, setHeadlessUpdate] = useState<HeadlessUpdateStatusPayload | null>(null);
+	const [checkingHeadlessUpdate, setCheckingHeadlessUpdate] = useState(false);
+	const [applyingHeadlessUpdate, setApplyingHeadlessUpdate] = useState(false);
+
+	const loadHeadlessUpdateStatus = useCallback(async () => {
+		if (!canManageSettings) return;
+		setCheckingHeadlessUpdate(true);
+		try {
+			const res = await apiFetch<{ update: HeadlessUpdateStatusPayload }>('/api/v1/pulse/headless/update');
+			setHeadlessUpdate(res.update);
+			if (res.update.updating) setApplyingHeadlessUpdate(true);
+		} catch {
+			// ignore
+		} finally {
+			setCheckingHeadlessUpdate(false);
+		}
+	}, [canManageSettings]);
+
+	const triggerHeadlessUpdate = async () => {
+		setApplyingHeadlessUpdate(true);
+		try {
+			const res = await apiFetch<{ ok: boolean; updating: boolean; message: string }>('/api/v1/pulse/headless/update', {
+				method: 'POST',
+			});
+			notify(res.ok ? 'ok' : 'err', res.message);
+			if (!res.updating) setApplyingHeadlessUpdate(false);
+		} catch (err) {
+			setApplyingHeadlessUpdate(false);
+			notify('err', err instanceof Error ? err.message : 'Pulse Headless update failed');
+		}
+	};
+
+	useEffect(() => {
+		if (!applyingHeadlessUpdate) return;
+		let cancelled = false;
+		const startedAt = Date.now();
+		const poll = setInterval(async () => {
+			if (cancelled) return;
+			if (Date.now() - startedAt > 300_000) {
+				clearInterval(poll);
+				setApplyingHeadlessUpdate(false);
+				return;
+			}
+			try {
+				const res = await apiFetch<{ update: HeadlessUpdateStatusPayload }>('/api/v1/pulse/headless/update');
+				if (cancelled) return;
+				setHeadlessUpdate(res.update);
+				if (!res.update.updating && Date.now() - startedAt > 2500) {
+					clearInterval(poll);
+					setApplyingHeadlessUpdate(false);
+					void load();
+					if (res.update.lastError) {
+						notify('err', res.update.lastError);
+					} else if (res.update.lastMessage) {
+						notify('ok', res.update.lastMessage);
+					}
+				}
+			} catch {
+				// transient glitch while companion restarts
+			}
+		}, 2500);
+		return () => {
+			cancelled = true;
+			clearInterval(poll);
+		};
+	}, [applyingHeadlessUpdate]);
+
 	const loadUpdateStatus = async (fetchRemote = false) => {
 		if (!canManageSettings) return;
 		setCheckingUpdate(true);
@@ -397,7 +476,8 @@ export function SettingsSection({
 	useEffect(() => {
 		void load();
 		void loadUpdateStatus(false);
-	}, [canManageSettings]);
+		void loadHeadlessUpdateStatus();
+	}, [canManageSettings, loadHeadlessUpdateStatus]);
 
 	useEffect(() => {
 		if (!canManageSettings && showUsersTab && subTab !== 'users') {
@@ -1565,28 +1645,66 @@ export function SettingsSection({
 								</h3>
 								<p className="text-xs text-(--text-muted) mt-0.5">Managed WOL-bridge, LAN scanner &amp; host agent for Pulse&apos;s Devices tab.</p>
 							</div>
-							{headless && (
-								<Badge variant={headless.state === 'running' ? 'green' : headless.state === 'installing' || headless.state === 'starting' ? 'orange' : 'muted'}>
-									{headless.state} ({headless.mode})
-								</Badge>
-							)}
+							<div className="flex flex-wrap items-center gap-2">
+								{headlessUpdate?.version && (
+									<span className="font-mono text-xs text-(--text-muted)">
+										v{headlessUpdate.version}
+										{headlessUpdate.localCommit ? ` (${headlessUpdate.localCommit})` : ''}
+										{headlessUpdate.remoteCommit && headlessUpdate.localCommit && headlessUpdate.remoteCommit !== headlessUpdate.localCommit
+											? ` → ${headlessUpdate.remoteCommit}`
+											: ''}
+									</span>
+								)}
+								{headlessUpdate && (
+									<Badge variant={applyingHeadlessUpdate || headlessUpdate.updating ? 'orange' : headlessUpdate.updateAvailable ? 'accent' : 'green'}>
+										{applyingHeadlessUpdate || headlessUpdate.updating
+											? 'Updating...'
+											: headlessUpdate.updateAvailable
+												? 'Update available'
+												: 'Up to date'}
+									</Badge>
+								)}
+								{headless && (
+									<Badge variant={headless.state === 'running' ? 'green' : headless.state === 'installing' || headless.state === 'starting' ? 'orange' : 'muted'}>
+										{headless.state} ({headless.mode})
+									</Badge>
+								)}
+							</div>
 						</div>
 
 						{headless && (
 							<div className="space-y-3 text-xs">
 								<div className="flex flex-wrap items-center gap-2">
-									<a
-										href={headlessExternalUrl}
-										target="_blank"
-										rel="noreferrer"
-										className="inline-flex h-8 cursor-pointer items-center justify-center gap-2 rounded-2xl border border-(--border)/15 bg-(--background)/70 px-3 text-xs font-semibold text-(--text) backdrop-blur-md transition-all duration-150 hover:bg-(--background) active:scale-[0.98]"
-									>
-										<ExternalLink className="h-3.5 w-3.5" /> Open :{headless.port}
-									</a>
 									<Button
 										size="sm"
 										variant="secondary"
-										className={SECONDARY_BTN_CLASS}
+										className={`${SECONDARY_BTN_CLASS} rounded-full`}
+										disabled={checkingHeadlessUpdate || applyingHeadlessUpdate}
+										onClick={() => void loadHeadlessUpdateStatus()}
+									>
+										<RefreshCw className={`h-3.5 w-3.5 ${checkingHeadlessUpdate ? 'animate-spin' : ''}`} /> Check
+									</Button>
+									{headlessUpdate?.canSelfUpdate && (
+										<Button
+											size="sm"
+											variant={headlessUpdate.updateAvailable ? 'primary' : 'secondary'}
+											className={`${headlessUpdate.updateAvailable ? '' : SECONDARY_BTN_CLASS} rounded-full`}
+											loading={applyingHeadlessUpdate || headlessUpdate.updating}
+											onClick={() => void triggerHeadlessUpdate()}
+										>
+											<Download className="h-3.5 w-3.5" />
+											{applyingHeadlessUpdate || headlessUpdate.updating
+												? 'Updating...'
+												: headlessUpdate.updateAvailable
+													? 'Update Now'
+													: 'Pull & Rebuild'}
+										</Button>
+									)}
+									<Button
+										size="sm"
+										variant="secondary"
+										className={`${SECONDARY_BTN_CLASS} rounded-full`}
+										disabled={applyingHeadlessUpdate}
 										onClick={async () => {
 											await apiFetch('/api/v1/pulse/headless/restart', { method: 'POST' });
 											notify('ok', 'Restarting Pulse Headless companion...');
@@ -1595,9 +1713,18 @@ export function SettingsSection({
 									>
 										<RefreshCw className="h-3.5 w-3.5" /> Restart
 									</Button>
+									<a
+										href={headlessExternalUrl}
+										target="_blank"
+										rel="noreferrer"
+										className="inline-flex h-8 cursor-pointer items-center justify-center gap-2 rounded-full border border-(--border)/15 bg-(--background)/70 px-3 text-xs font-semibold text-(--text) backdrop-blur-md transition-all duration-150 hover:bg-(--background) active:scale-[0.98]"
+									>
+										<ExternalLink className="h-3.5 w-3.5" /> Open :{headless.port}
+									</a>
 									{headless.state !== 'running' && (
 										<Button
 											size="sm"
+											className="rounded-full"
 											onClick={async () => {
 												await apiFetch('/api/v1/pulse/headless/start', { method: 'POST' });
 												notify('ok', 'Installing / starting Pulse Headless on :4050...');
@@ -1608,6 +1735,10 @@ export function SettingsSection({
 										</Button>
 									)}
 								</div>
+								{headlessUpdate?.lastMessage && (applyingHeadlessUpdate || headlessUpdate.updating) && (
+									<div className="font-mono text-[11px] text-(--text-muted)">{headlessUpdate.lastMessage}</div>
+								)}
+								{headlessUpdate?.lastError && <div className="font-mono text-[11px] text-[var(--accent-red)]">{headlessUpdate.lastError}</div>}
 								{headless.lastError && <div className="text-[var(--accent-red)] font-mono">{headless.lastError}</div>}
 							</div>
 						)}

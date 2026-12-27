@@ -251,4 +251,16 @@ export async function registerPulseRoutes(
 		deps.headlessSupervisor.stop();
 		return { ok: true, headless: await deps.headlessSupervisor.getStatus() };
 	});
+
+	app.get('/api/v1/pulse/headless/update', async (req, reply) => {
+		if (!(await deps.auth.requirePermission(req, reply, 'manageSettings'))) return;
+		const update = await deps.headlessSupervisor.getUpdateStatus();
+		return { update };
+	});
+
+	app.post('/api/v1/pulse/headless/update', async (req, reply) => {
+		if (!(await deps.auth.requirePermission(req, reply, 'manageSettings'))) return;
+		const result = deps.headlessSupervisor.triggerUpdate();
+		return reply.code(result.ok ? 202 : 400).send(result);
+	});
 }
