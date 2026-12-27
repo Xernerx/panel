@@ -1,5 +1,15 @@
 # @xernerx/panel-web
 
+## 0.4.0
+
+### Minor Changes
+
+- 8bc1286: Add remote update check and self-update support for the companion **Pulse Headless (:4050)** directly inside **Server Settings → Pulse** (`GET /api/v1/pulse/headless/update` and `POST /api/v1/pulse/headless/update`), running updates asynchronously in the background so Pulse Relay connections never time out, with local git-repo and systemd `Restart` fallback for external headless installations.
+
+### Patch Changes
+
+- @xernerx/panel-shared@0.4.0
+
 ## 0.3.1
 
 ### Patch Changes
