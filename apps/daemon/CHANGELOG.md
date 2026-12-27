@@ -1,5 +1,11 @@
 # @xernerx/panel-daemon
 
+## 0.3.1
+
+### Patch Changes
+
+- @xernerx/panel-shared@0.3.1
+
 ## 0.3.0
 
 ### Minor Changes
