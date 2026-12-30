@@ -9,6 +9,9 @@ export class MockDockerAdapter implements DockerAdapter {
 	public images = new Map<string, ImageSummary>();
 	public volumes = new Map<string, VolumeSummary>();
 	public networks = new Map<string, NetworkSummary>();
+	public containerMeta = new Map<string, { exitCode: number; oomKilled?: boolean; restartPolicy?: string }>();
+	/** Test helper: if set, the next created container immediately exits with this crash state. */
+	public nextContainerCrash: { exitCode: number; oomKilled?: boolean; logs?: string[] } | null = null;
 
 	constructor() {
 		const id = '1111111111112222222222223333333333334444444444445555555555556666';
@@ -93,7 +96,21 @@ export class MockDockerAdapter implements DockerAdapter {
 	public async inspectContainer(id: string): Promise<Record<string, unknown>> {
 		const c = this.containers.get(id);
 		if (!c) throw new Error(`Container ${id} not found`);
-		return { Id: c.id, Name: `/${c.name}`, State: { Status: c.state }, Config: { Image: c.image, Labels: c.labels } };
+		const meta = this.containerMeta.get(id);
+		const running = c.state === 'running';
+		return {
+			Id: c.id,
+			Name: `/${c.name}`,
+			State: {
+				Status: c.state,
+				Running: running,
+				Restarting: c.state === 'restarting',
+				OOMKilled: Boolean(meta?.oomKilled),
+				ExitCode: meta?.exitCode ?? 0,
+			},
+			RestartCount: 0,
+			Config: { Image: c.image, Labels: c.labels },
+		};
 	}
 
 	public async startContainer(id: string): Promise<void> {
@@ -122,17 +139,36 @@ export class MockDockerAdapter implements DockerAdapter {
 	public async removeContainer(id: string): Promise<void> {
 		if (!this.containers.delete(id)) throw new Error(`Container ${id} not found`);
 		this.logs.delete(id);
+		this.containerMeta.delete(id);
+	}
+
+	public async renameContainer(id: string, newName: string): Promise<void> {
+		const c = this.containers.get(id);
+		if (!c) throw new Error(`Container ${id} not found`);
+		c.name = newName;
+	}
+
+	public async updateContainerRestartPolicy(id: string, restartPolicy: 'no' | 'always' | 'unless-stopped' | 'on-failure'): Promise<void> {
+		if (!this.containers.has(id)) throw new Error(`Container ${id} not found`);
+		const prev = this.containerMeta.get(id) ?? { exitCode: 0 };
+		this.containerMeta.set(id, { ...prev, restartPolicy });
 	}
 
 	public async createAndStartContainer(options: CreateContainerOptions): Promise<{ id: string }> {
 		const id = crypto.randomBytes(32).toString('hex');
+		const crash = this.nextContainerCrash;
+		this.nextContainerCrash = null;
+
+		const state = crash ? 'exited' : 'running';
+		const status = crash ? `Exited (${crash.exitCode}) just now` : 'Up 1 second';
+
 		this.containers.set(id, {
 			id,
 			shortId: id.slice(0, 12),
 			name: options.name,
 			image: options.image,
-			state: 'running',
-			status: 'Up 1 second',
+			state,
+			status,
 			createdAt: new Date().toISOString(),
 			ports: (options.ports || []).map((p) => ({
 				privatePort: p.containerPort,
@@ -143,7 +179,20 @@ export class MockDockerAdapter implements DockerAdapter {
 			networks: options.networkName ? [options.networkName] : ['bridge'],
 			projectId: options.labels?.['xernerx.panel.project'],
 		});
-		this.logs.set(id, [{ stream: 'stdout', line: `Started ${options.name} (${options.image})`, timestamp: new Date().toISOString() }]);
+		this.containerMeta.set(id, {
+			exitCode: crash ? crash.exitCode : 0,
+			oomKilled: Boolean(crash?.oomKilled),
+			restartPolicy: options.restartPolicy,
+		});
+		const now = new Date().toISOString();
+		if (crash?.logs?.length) {
+			this.logs.set(
+				id,
+				crash.logs.map((line) => ({ stream: 'stderr' as const, line, timestamp: now }))
+			);
+		} else {
+			this.logs.set(id, [{ stream: 'stdout', line: `Started ${options.name} (${options.image})`, timestamp: now }]);
+		}
 		return { id };
 	}
 
@@ -268,6 +317,13 @@ export class MockDockerAdapter implements DockerAdapter {
 		const c = this.containers.get(containerId);
 		if (c && !c.networks.includes(networkName)) {
 			c.networks.push(networkName);
+		}
+	}
+
+	public async disconnectContainerFromNetwork(networkName: string, containerId: string): Promise<void> {
+		const c = this.containers.get(containerId);
+		if (c) {
+			c.networks = c.networks.filter((n) => n !== networkName);
 		}
 	}
 

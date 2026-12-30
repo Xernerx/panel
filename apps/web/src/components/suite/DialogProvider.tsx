@@ -1,9 +1,8 @@
 /** @format */
 
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { X } from 'lucide-react';
+import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
 import { Button, Input } from '@xernerx/react-ui';
+import { Confirm, Modal } from '@xernerx/react-components';
 
 export interface ConfirmDialogOptions {
 	title: string;
@@ -76,89 +75,72 @@ export function DialogProvider({ children }: { children: React.ReactNode }) {
 		});
 	}, []);
 
-	useEffect(() => {
-		if (!active) return;
-		const onKey = (e: KeyboardEvent) => {
-			if (e.key === 'Escape') {
-				e.preventDefault();
-				closeWithCancel();
-			}
-		};
-		window.addEventListener('keydown', onKey);
-		return () => window.removeEventListener('keydown', onKey);
-	}, [active, closeWithCancel]);
+	const handleConfirmAccept = useCallback(() => {
+		const cur = activeRef.current;
+		if (!cur || cur.kind !== 'confirm') return;
+		setActive(null);
+		cur.resolve(true);
+	}, []);
 
-	const handleSubmit = (e: React.FormEvent) => {
+	const handlePromptSubmit = (e: React.FormEvent) => {
 		e.preventDefault();
 		const cur = activeRef.current;
-		if (!cur) return;
+		if (!cur || cur.kind !== 'prompt') return;
 		setActive(null);
-		if (cur.kind === 'confirm') {
-			cur.resolve(true);
-		} else {
-			const trimmed = draft.trim();
-			cur.resolve(trimmed ? trimmed : null);
-		}
+		const trimmed = draft.trim();
+		cur.resolve(trimmed ? trimmed : null);
 	};
-
-	const modalNode =
-		active && typeof document !== 'undefined'
-			? createPortal(
-					<div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/55 p-4 backdrop-blur-md" onMouseDown={closeWithCancel}>
-						<form
-							onSubmit={handleSubmit}
-							onMouseDown={(e) => e.stopPropagation()}
-							className="w-full max-w-md rounded-3xl border border-(--border)/15 bg-(--foreground)/95 p-6 shadow-2xl backdrop-blur-xl space-y-4"
-						>
-							<div className="flex items-start justify-between gap-4">
-								<div>
-									<h2 className="text-base font-bold text-(--text)">{active.options.title}</h2>
-									{active.options.message && <p className="mt-1 text-xs leading-relaxed text-(--text-muted)">{active.options.message}</p>}
-								</div>
-								<button
-									type="button"
-									onClick={closeWithCancel}
-									className="cursor-pointer rounded-full border border-(--border)/10 bg-(--background)/50 p-1.5 text-(--text-muted) transition hover:text-(--text)"
-									aria-label="Close"
-								>
-									<X className="h-4 w-4" />
-								</button>
-							</div>
-
-							{active.kind === 'prompt' && (
-								<Input
-									autoFocus
-									required
-									value={draft}
-									onChange={(e) => setDraft(e.target.value)}
-									placeholder={active.options.placeholder}
-									className="font-mono"
-								/>
-							)}
-
-							<div className="flex justify-end gap-2 pt-1">
-								<Button type="button" size="sm" variant="ghost" onClick={closeWithCancel}>
-									{active.options.cancelLabel || 'Cancel'}
-								</Button>
-								<Button
-									type="submit"
-									size="sm"
-									autoFocus={active.kind === 'confirm'}
-									variant={active.kind === 'confirm' ? (active.options.variant ?? 'danger') : 'primary'}
-								>
-									{active.options.confirmLabel || (active.kind === 'confirm' ? 'Confirm' : 'Create')}
-								</Button>
-							</div>
-						</form>
-					</div>,
-					document.body
-				)
-			: null;
 
 	return (
 		<DialogContext.Provider value={{ confirm, prompt }}>
 			{children}
-			{modalNode}
+
+			{active?.kind === 'confirm' && (
+				<Confirm
+					open
+					onOpenChange={(open) => {
+						if (!open) closeWithCancel();
+					}}
+					onCancel={closeWithCancel}
+					onConfirm={handleConfirmAccept}
+					title={active.options.title}
+					description={active.options.message}
+					confirmLabel={active.options.confirmLabel || 'Confirm'}
+					cancelLabel={active.options.cancelLabel || 'Cancel'}
+					variant={active.options.variant ?? 'danger'}
+				/>
+			)}
+
+			{active?.kind === 'prompt' && (
+				<Modal
+					open
+					size="md"
+					onOpenChange={(open) => {
+						if (!open) closeWithCancel();
+					}}
+					title={active.options.title}
+					description={active.options.message}
+				>
+					<form onSubmit={handlePromptSubmit} className="space-y-4">
+						<Input
+							autoFocus
+							required
+							value={draft}
+							onChange={(e) => setDraft(e.target.value)}
+							placeholder={active.options.placeholder}
+							className="font-mono"
+						/>
+						<div className="flex justify-end gap-2 pt-1">
+							<Button type="button" size="sm" ghost onClick={closeWithCancel}>
+								{active.options.cancelLabel || 'Cancel'}
+							</Button>
+							<Button type="submit" size="sm" variant="primary">
+								{active.options.confirmLabel || 'Create'}
+							</Button>
+						</div>
+					</form>
+				</Modal>
+			)}
 		</DialogContext.Provider>
 	);
 }

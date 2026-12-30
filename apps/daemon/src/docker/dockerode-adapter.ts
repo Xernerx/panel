@@ -241,6 +241,16 @@ export class DockerodeAdapter implements DockerAdapter {
 		await this.docker.getContainer(id).remove({ force, v: false });
 	}
 
+	public async renameContainer(id: string, newName: string): Promise<void> {
+		await this.docker.getContainer(id).rename({ name: newName });
+	}
+
+	public async updateContainerRestartPolicy(id: string, restartPolicy: 'no' | 'always' | 'unless-stopped' | 'on-failure'): Promise<void> {
+		await this.docker.getContainer(id).update({
+			RestartPolicy: { Name: restartPolicy },
+		});
+	}
+
 	public async createAndStartContainer(options: CreateContainerOptions): Promise<{ id: string }> {
 		const exposedPorts: Record<string, Record<string, never>> = {};
 		const portBindings: Record<string, Array<{ HostPort: string }>> = {};
@@ -283,16 +293,252 @@ export class DockerodeAdapter implements DockerAdapter {
 		return { id: container.id };
 	}
 
+	private formatDockerLifecycleEvent(
+		raw: { Action?: string; time?: number; timeNano?: number; Actor?: { Attributes?: Record<string, string> } },
+		state: { seenDie: boolean; pendingOomAtMs: number | null }
+	): ContainerLogChunk | null {
+		const action = raw.Action;
+		if (!action) return null;
+		const tsMs =
+			typeof raw.timeNano === 'number' && raw.timeNano > 0
+				? Math.floor(raw.timeNano / 1_000_000)
+				: typeof raw.time === 'number' && raw.time > 0
+					? raw.time * 1000
+					: Date.now();
+		const timestamp = new Date(tsMs).toISOString();
+		const attrs = raw.Actor?.Attributes || {};
+
+		if (action === 'oom') {
+			state.pendingOomAtMs = tsMs;
+			return {
+				stream: 'stderr',
+				timestamp,
+				line: 'CRITICAL · Container killed by OOM (Out of Memory)',
+				event: { kind: 'oom', oomKilled: true },
+			};
+		}
+
+		if (action === 'die') {
+			state.seenDie = true;
+			const exitCode = Number.parseInt(attrs.exitCode ?? '0', 10);
+			const safeExitCode = Number.isFinite(exitCode) ? exitCode : 0;
+			const restarting = attrs.restarting === 'true';
+			const execDuration = attrs.execDuration !== undefined ? Number.parseFloat(attrs.execDuration) : undefined;
+			const execDurationSec = execDuration !== undefined && Number.isFinite(execDuration) ? execDuration : undefined;
+			const oomKilled = state.pendingOomAtMs !== null && Math.abs(tsMs - state.pendingOomAtMs) <= 3000;
+			state.pendingOomAtMs = null;
+
+			const durText = execDurationSec !== undefined ? ` after ${execDurationSec}s` : '';
+			const restartText = restarting ? ' — Docker will restart container' : '';
+
+			if (oomKilled) {
+				return {
+					stream: 'stderr',
+					timestamp,
+					line: `CRITICAL · Process killed by OOM (exit code ${safeExitCode})${durText}${restartText}`,
+					event: { kind: 'oom', exitCode: safeExitCode, oomKilled: true, restarting, execDurationSec },
+				};
+			}
+			if (safeExitCode !== 0) {
+				return {
+					stream: 'stderr',
+					timestamp,
+					line: `CRITICAL · Process crashed (exit code ${safeExitCode})${durText}${restartText}`,
+					event: { kind: 'crash', exitCode: safeExitCode, restarting, execDurationSec },
+				};
+			}
+			return {
+				stream: 'system',
+				timestamp,
+				line: `Process exited cleanly (exit code 0)${durText}${restartText}`,
+				event: { kind: 'exit', exitCode: 0, restarting, execDurationSec },
+			};
+		}
+
+		if (action === 'start') {
+			const isRestart = state.seenDie;
+			return {
+				stream: 'system',
+				timestamp,
+				line: isRestart ? 'Process restarted by Docker' : 'Container started',
+				event: { kind: isRestart ? 'restart' : 'start' },
+			};
+		}
+
+		if (action === 'stop') {
+			return {
+				stream: 'system',
+				timestamp,
+				line: 'Container stopped',
+				event: { kind: 'stop' },
+			};
+		}
+
+		return null;
+	}
+
+	private async fetchHistoricalContainerEvents(id: string, sinceSec: number, untilSec: number): Promise<ContainerLogChunk[]> {
+		if (untilSec < sinceSec) return [];
+		try {
+			const stream = (await this.docker.getEvents({
+				since: sinceSec,
+				until: untilSec,
+				filters: JSON.stringify({
+					type: ['container'],
+					container: [id],
+					event: ['start', 'die', 'oom', 'stop'],
+				}),
+			})) as unknown as NodeJS.ReadableStream & { destroy?: () => void };
+
+			return await new Promise<ContainerLogChunk[]>((resolve) => {
+				const rawEvents: Array<{ Action?: string; time?: number; timeNano?: number; Actor?: { Attributes?: Record<string, string> } }> = [];
+				let buf = '';
+				let settled = false;
+
+				const finish = () => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(timeout);
+					const state = { seenDie: false, pendingOomAtMs: null as number | null };
+					const chunks: ContainerLogChunk[] = [];
+					for (const ev of rawEvents) {
+						const mapped = this.formatDockerLifecycleEvent(ev, state);
+						if (!mapped) continue;
+						// Collapse standalone 'oom' immediately followed by oom-enriched 'die'
+						if (mapped.event?.kind === 'oom' && mapped.event.exitCode !== undefined && chunks[chunks.length - 1]?.event?.kind === 'oom' && chunks[chunks.length - 1]?.event?.exitCode === undefined) {
+							chunks.pop();
+						}
+						chunks.push(mapped);
+					}
+					resolve(chunks);
+				};
+
+				const timeout = setTimeout(() => {
+					try {
+						stream.destroy?.();
+					} catch {
+						// ignore
+					}
+					finish();
+				}, 2500);
+
+				stream.on('data', (chunk: Buffer | string) => {
+					buf += chunk.toString('utf8');
+					const parts = buf.split('\n');
+					buf = parts.pop() ?? '';
+					for (const line of parts) {
+						const trimmed = line.trim();
+						if (!trimmed) continue;
+						try {
+							rawEvents.push(JSON.parse(trimmed));
+						} catch {
+							// ignore malformed event frame
+						}
+					}
+				});
+				stream.on('end', finish);
+				stream.on('error', finish);
+			});
+		} catch {
+			return [];
+		}
+	}
+
+	private mergeLogsAndEvents(
+		logs: ContainerLogChunk[],
+		events: ContainerLogChunk[],
+		inspectData: Docker.ContainerInspectInfo | null
+	): ContainerLogChunk[] {
+		const mergedEvents = [...events];
+
+		// Fallback boundary synthesis from container inspect when Docker's event ring buffer evicted older restarts
+		if (inspectData && logs.length > 0) {
+			const state = inspectData.State || {};
+			const restartCount = Number(inspectData.RestartCount ?? 0);
+			const firstLogMs = Date.parse(logs[0]!.timestamp);
+			const lastLogMs = Date.parse(logs[logs.length - 1]!.timestamp);
+			const startedMs = state.StartedAt ? Date.parse(state.StartedAt) : NaN;
+			const finishedMs = state.FinishedAt && !state.FinishedAt.startsWith('0001-') ? Date.parse(state.FinishedAt) : NaN;
+
+			if (restartCount > 0 && !Number.isNaN(startedMs) && !Number.isNaN(firstLogMs) && startedMs > firstLogMs + 500 && startedMs <= lastLogMs + 2000) {
+				const hasNearbyStart = mergedEvents.some(
+					(e) => (e.event?.kind === 'start' || e.event?.kind === 'restart') && Math.abs(Date.parse(e.timestamp) - startedMs) <= 3000
+				);
+				if (!hasNearbyStart) {
+					if (!Number.isNaN(finishedMs) && finishedMs >= firstLogMs && finishedMs <= startedMs) {
+						const exitCode = typeof state.ExitCode === 'number' ? state.ExitCode : 0;
+						const oom = Boolean(state.OOMKilled);
+						mergedEvents.push({
+							stream: oom || exitCode !== 0 ? 'stderr' : 'system',
+							timestamp: new Date(finishedMs).toISOString(),
+							line: oom
+								? `CRITICAL · Process killed by OOM (exit code ${exitCode}) — Docker restarted container`
+								: exitCode !== 0
+									? `CRITICAL · Process crashed (exit code ${exitCode}) — Docker restarted container`
+									: 'Process exited cleanly (exit code 0) — Docker restarted container',
+							event: { kind: oom ? 'oom' : exitCode !== 0 ? 'crash' : 'exit', exitCode, oomKilled: oom || undefined, restarting: true },
+						});
+					}
+					mergedEvents.push({
+						stream: 'system',
+						timestamp: new Date(startedMs).toISOString(),
+						line: 'Process restarted by Docker',
+						event: { kind: 'restart' },
+					});
+				}
+			}
+		}
+
+		// Only keep historical lifecycle events relevant to the fetched log window
+		let scopedEvents = mergedEvents;
+		if (logs.length > 0) {
+			const firstLogMs = Date.parse(logs[0]!.timestamp);
+			if (!Number.isNaN(firstLogMs)) {
+				scopedEvents = mergedEvents.filter((e) => {
+					const t = Date.parse(e.timestamp);
+					return Number.isNaN(t) || t >= firstLogMs - 2000;
+				});
+			}
+		}
+
+		const priority = (c: ContainerLogChunk): number => {
+			if (!c.event) return 1;
+			if (c.event.kind === 'start' || c.event.kind === 'restart') return 0;
+			return 2; // exit/crash/oom/stop right after the run's last line
+		};
+
+		return [...logs, ...scopedEvents]
+			.map((item, idx) => ({ item, idx, ts: Date.parse(item.timestamp) }))
+			.sort((a, b) => {
+				const aValid = !Number.isNaN(a.ts);
+				const bValid = !Number.isNaN(b.ts);
+				if (aValid && bValid && a.ts !== b.ts) return a.ts - b.ts;
+				const pDiff = priority(a.item) - priority(b.item);
+				if (pDiff !== 0) return pDiff;
+				return a.idx - b.idx;
+			})
+			.map((entry) => entry.item);
+	}
+
 	public async getContainerLogs(id: string, options?: { tail?: number; timestamps?: boolean }): Promise<ContainerLogChunk[]> {
-		const raw = await this.docker.getContainer(id).logs({
-			stdout: true,
-			stderr: true,
-			follow: false,
-			tail: options?.tail ?? 200,
-			timestamps: options?.timestamps ?? true,
-		});
+		const container = this.docker.getContainer(id);
+		const [raw, inspectData] = await Promise.all([
+			container.logs({
+				stdout: true,
+				stderr: true,
+				follow: false,
+				tail: options?.tail ?? 200,
+				timestamps: options?.timestamps ?? true,
+			}),
+			container.inspect().catch(() => null),
+		]);
 		const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw), 'utf8');
-		return splitLogLines(demuxDockerLogBuffer(buf));
+		const logs = splitLogLines(demuxDockerLogBuffer(buf));
+		const nowSec = Math.floor(Date.now() / 1000);
+		const oldestMs = logs[0] ? Date.parse(logs[0].timestamp) : NaN;
+		const sinceSec = !Number.isNaN(oldestMs) ? Math.max(0, Math.floor(oldestMs / 1000) - 5) : Math.max(0, nowSec - 3600);
+		const events = await this.fetchHistoricalContainerEvents(id, sinceSec, nowSec);
+		return this.mergeLogsAndEvents(logs, events, inspectData);
 	}
 
 	public async streamContainerLogs(
@@ -301,46 +547,230 @@ export class DockerodeAdapter implements DockerAdapter {
 		onChunk: (chunk: ContainerLogChunk) => void,
 		onEnd: (error?: string) => void
 	): Promise<StreamHandle> {
-		const stream = (await this.docker.getContainer(id).logs({
-			stdout: true,
-			stderr: true,
-			follow: true,
-			tail: options.tail ?? 100,
-			timestamps: options.timestamps ?? true,
-		})) as unknown as NodeJS.ReadableStream & { destroy?: () => void };
-
+		const container = this.docker.getContainer(id);
 		let closed = false;
+		let activeLogStream: (NodeJS.ReadableStream & { destroy?: () => void }) | null = null;
+		let activeEventStream: (NodeJS.ReadableStream & { destroy?: () => void }) | null = null;
+		let endGraceTimer: ReturnType<typeof setTimeout> | null = null;
 
-		stream.on('data', (chunk: Buffer | string) => {
-			if (closed) return;
-			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
-			const lines = splitLogLines(demuxDockerLogBuffer(buf));
-			for (const line of lines) {
-				onChunk(line);
+		const cleanup = () => {
+			if (endGraceTimer) {
+				clearTimeout(endGraceTimer);
+				endGraceTimer = null;
 			}
-		});
+			try {
+				activeLogStream?.destroy?.();
+			} catch {
+				// ignore
+			}
+			activeLogStream = null;
+			try {
+				activeEventStream?.destroy?.();
+			} catch {
+				// ignore
+			}
+			activeEventStream = null;
+		};
 
-		stream.on('error', (err: Error) => {
+		const finish = (error?: string) => {
 			if (closed) return;
 			closed = true;
-			onEnd(err.message);
-		});
+			cleanup();
+			onEnd(error);
+		};
 
-		stream.on('end', () => {
+		// 1. Fetch historical tail + container inspect + historical Docker lifecycle events
+		const nowMs = Date.now();
+		const nowSec = Math.floor(nowMs / 1000);
+		const [rawHist, inspectData] = await Promise.all([
+			container.logs({
+				stdout: true,
+				stderr: true,
+				follow: false,
+				tail: options.tail ?? 150,
+				timestamps: options.timestamps ?? true,
+			}),
+			container.inspect().catch(() => null),
+		]);
+
+		if (closed) return { close: () => {} };
+
+		const histBuf = Buffer.isBuffer(rawHist) ? rawHist : Buffer.from(String(rawHist), 'utf8');
+		const histLogs = splitLogLines(demuxDockerLogBuffer(histBuf));
+		const oldestMs = histLogs[0] ? Date.parse(histLogs[0].timestamp) : NaN;
+		const sinceSec = !Number.isNaN(oldestMs) ? Math.max(0, Math.floor(oldestMs / 1000) - 5) : Math.max(0, nowSec - 3600);
+		const histEvents = await this.fetchHistoricalContainerEvents(id, sinceSec, nowSec);
+
+		if (closed) return { close: () => {} };
+
+		const mergedHistory = this.mergeLogsAndEvents(histLogs, histEvents, inspectData);
+		const recentKeys = new Set<string>();
+		const trackKey = (c: ContainerLogChunk) => {
+			const k = `${c.timestamp}|${c.stream}|${c.line}`;
+			recentKeys.add(k);
+			if (recentKeys.size > 400) {
+				const first = recentKeys.values().next().value;
+				if (first !== undefined) recentKeys.delete(first);
+			}
+			return k;
+		};
+
+		for (const item of mergedHistory) {
+			trackKey(item);
+			onChunk(item);
+		}
+
+		// Determine if container is currently alive or auto-restarting
+		const inspectState = (inspectData?.State || {}) as { Running?: boolean; Restarting?: boolean };
+		let containerExpectsRestart = Boolean(inspectState.Restarting);
+		const liveEventState = {
+			seenDie: mergedHistory.some((m) => m.event?.kind === 'crash' || m.event?.kind === 'exit' || m.event?.kind === 'oom') || Number(inspectData?.RestartCount ?? 0) > 0,
+			pendingOomAtMs: null as number | null,
+		};
+
+		const attachLiveLogs = async (followSinceSec: number) => {
 			if (closed) return;
-			closed = true;
-			onEnd();
-		});
+			try {
+				activeLogStream?.destroy?.();
+			} catch {
+				// ignore
+			}
+			try {
+				const stream = (await container.logs({
+					stdout: true,
+					stderr: true,
+					follow: true,
+					since: followSinceSec,
+					timestamps: options.timestamps ?? true,
+				})) as unknown as NodeJS.ReadableStream & { destroy?: () => void };
+				if (closed) {
+					stream.destroy?.();
+					return;
+				}
+				activeLogStream = stream;
+
+				stream.on('data', (chunk: Buffer | string) => {
+					if (closed) return;
+					const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+					const lines = splitLogLines(demuxDockerLogBuffer(buf));
+					for (const line of lines) {
+						const k = `${line.timestamp}|${line.stream}|${line.line}`;
+						if (recentKeys.has(k)) continue;
+						trackKey(line);
+						onChunk(line);
+					}
+				});
+
+				stream.on('error', (err: Error) => {
+					if (closed) return;
+					if (!containerExpectsRestart) {
+						finish(err.message);
+					}
+				});
+
+				stream.on('end', () => {
+					if (closed || activeLogStream !== stream) return;
+					activeLogStream = null;
+					// Give Docker's die/restart event a brief moment to arrive before deciding whether to close
+					if (endGraceTimer) clearTimeout(endGraceTimer);
+					endGraceTimer = setTimeout(async () => {
+						if (closed || activeLogStream) return;
+						if (containerExpectsRestart) return;
+						const latest = (await container.inspect().catch(() => null)) as { State?: { Running?: boolean; Restarting?: boolean } } | null;
+						if (closed) return;
+						if (latest?.State?.Restarting) {
+							containerExpectsRestart = true;
+							return;
+						}
+						if (latest?.State?.Running) {
+							void attachLiveLogs(Math.floor(Date.now() / 1000) - 1);
+							return;
+						}
+						finish();
+					}, 600);
+				});
+			} catch (err) {
+				if (!containerExpectsRestart) {
+					finish(err instanceof Error ? err.message : 'Log stream failed');
+				}
+			}
+		};
+
+		// 2. If container is stopped and not restarting, we already emitted history — end cleanly
+		if (!inspectState.Running && !inspectState.Restarting) {
+			finish();
+			return { close: () => {} };
+		}
+
+		// 3. Subscribe to live Docker lifecycle events for this container (stays open across restarts!)
+		try {
+			const evStream = (await this.docker.getEvents({
+				since: nowSec,
+				filters: JSON.stringify({
+					type: ['container'],
+					container: [id],
+					event: ['start', 'die', 'oom', 'stop'],
+				}),
+			})) as unknown as NodeJS.ReadableStream & { destroy?: () => void };
+
+			if (!closed) {
+				activeEventStream = evStream;
+				let evBuf = '';
+				evStream.on('data', (chunk: Buffer | string) => {
+					if (closed) return;
+					evBuf += chunk.toString('utf8');
+					const parts = evBuf.split('\n');
+					evBuf = parts.pop() ?? '';
+					for (const line of parts) {
+						const trimmed = line.trim();
+						if (!trimmed) continue;
+						try {
+							const parsed = JSON.parse(trimmed) as { Action?: string; time?: number; timeNano?: number; Actor?: { Attributes?: Record<string, string> } };
+							const mapped = this.formatDockerLifecycleEvent(parsed, liveEventState);
+							if (!mapped) continue;
+							const k = `${mapped.timestamp}|${mapped.stream}|${mapped.line}`;
+							if (recentKeys.has(k)) continue;
+							trackKey(mapped);
+							if (mapped.event?.kind === 'crash' || mapped.event?.kind === 'exit' || mapped.event?.kind === 'oom') {
+								containerExpectsRestart = Boolean(mapped.event.restarting);
+							} else if (mapped.event?.kind === 'stop') {
+								containerExpectsRestart = false;
+							}
+							onChunk(mapped);
+							if (mapped.event?.kind === 'start' || mapped.event?.kind === 'restart') {
+								containerExpectsRestart = false;
+								if (endGraceTimer) {
+									clearTimeout(endGraceTimer);
+									endGraceTimer = null;
+								}
+								const startSec = Math.max(0, Math.floor(Date.parse(mapped.timestamp) / 1000) - 1);
+								void attachLiveLogs(startSec);
+							}
+						} catch {
+							// ignore malformed event JSON
+						}
+					}
+				});
+				evStream.on('error', () => {
+					// non-fatal; log stream still runs
+				});
+			} else {
+				evStream.destroy?.();
+			}
+		} catch {
+			// non-fatal if Docker events unavailable
+		}
+
+		// 4. Attach live log follow stream (if currently running; if currently in restart backoff, live events will attach on 'start')
+		if (inspectState.Running) {
+			await attachLiveLogs(Math.max(0, nowSec - 1));
+		}
 
 		return {
 			close: () => {
 				if (closed) return;
 				closed = true;
-				try {
-					stream.destroy?.();
-				} catch {
-					// ignore
-				}
+				cleanup();
 			},
 		};
 	}
@@ -521,6 +951,18 @@ export class DockerodeAdapter implements DockerAdapter {
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
 			if (msg.toLowerCase().includes('already exists') || msg.toLowerCase().includes('already connected')) {
+				return;
+			}
+			throw err;
+		}
+	}
+
+	public async disconnectContainerFromNetwork(networkName: string, containerId: string): Promise<void> {
+		try {
+			await this.docker.getNetwork(networkName).disconnect({ Container: containerId, Force: false });
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			if (msg.toLowerCase().includes('is not connected') || msg.toLowerCase().includes('not found')) {
 				return;
 			}
 			throw err;

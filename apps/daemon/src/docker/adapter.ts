@@ -38,6 +38,8 @@ export interface DockerAdapter {
 	restartContainer(id: string, timeoutSeconds?: number): Promise<void>;
 	killContainer(id: string): Promise<void>;
 	removeContainer(id: string, force?: boolean): Promise<void>;
+	renameContainer(id: string, newName: string): Promise<void>;
+	updateContainerRestartPolicy(id: string, restartPolicy: 'no' | 'always' | 'unless-stopped' | 'on-failure'): Promise<void>;
 	createAndStartContainer(options: CreateContainerOptions): Promise<{ id: string }>;
 	getContainerLogs(id: string, options?: { tail?: number; timestamps?: boolean }): Promise<ContainerLogChunk[]>;
 	streamContainerLogs(
@@ -59,6 +61,7 @@ export interface DockerAdapter {
 	listNetworks(): Promise<NetworkSummary[]>;
 	ensureNetwork(name: string, labels?: Record<string, string>): Promise<NetworkSummary>;
 	connectContainerToNetwork(networkName: string, containerId: string, aliases?: string[]): Promise<void>;
+	disconnectContainerFromNetwork(networkName: string, containerId: string): Promise<void>;
 	removeNetwork(id: string): Promise<void>;
 	listContainerFiles(containerId: string, dirPath: string): Promise<FileEntry[]>;
 	readContainerFile(containerId: string, filePath: string): Promise<{ buffer: Buffer; sizeBytes: number }>;

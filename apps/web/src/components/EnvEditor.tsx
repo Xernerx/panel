@@ -1,10 +1,12 @@
 /** @format */
 
-import React, { useEffect, useState } from 'react';
-import { AlertTriangle, Check, Copy, Download, Eye, EyeOff, KeyRound, Lock, Plus, Rocket, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Check, Copy, Download, Eye, EyeOff, KeyRound, Lock, Plus, Rocket, Trash2, Upload } from 'lucide-react';
 import { parseDotEnv, type EnvScope, type EnvVariableView } from '@xernerx/panel-shared';
+import { useRefresh, useUniversalRefresh } from '@xernerx/react-providers';
+import { Badge, Button, Card, Input, Selector, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableRowHeader, Toggle } from '@xernerx/react-ui';
+import { Alert, EmptyState, ErrorState, LoadingState, Modal } from '@xernerx/react-components';
 import { apiFetch } from '../lib/api';
-import { Badge, Button, Input, Modal, Selector, Toggle } from '@xernerx/react-ui';
 
 const SCOPE_LABELS: Record<EnvScope, string> = {
 	both: 'Build + Runtime',
@@ -25,9 +27,13 @@ export function EnvEditor({
 	onRedeploy?: () => void;
 	notify: (type: 'ok' | 'err', text: string) => void;
 }) {
+	const { trackRefresh } = useRefresh();
 	const [vars, setVars] = useState<EnvVariableView[]>([]);
 	const [revealedValues, setRevealedValues] = useState<Record<string, string>>({});
 	const [loading, setLoading] = useState(true);
+	const [refreshing, setRefreshing] = useState(false);
+	const [loadError, setLoadError] = useState<string | null>(null);
+	const hasLoadedOnceRef = useRef(false);
 
 	const [newKey, setNewKey] = useState('');
 	const [newValue, setNewValue] = useState('');
@@ -40,21 +46,36 @@ export function EnvEditor({
 	const [copiedId, setCopiedId] = useState<string | null>(null);
 
 	const load = async () => {
-		setLoading(true);
+		if (hasLoadedOnceRef.current) {
+			setRefreshing(true);
+		} else {
+			setLoading(true);
+		}
+		setLoadError(null);
 		try {
 			const res = await apiFetch<{ variables: EnvVariableView[] }>(`/api/v1/services/${serviceId}/env`);
 			setVars(res.variables);
+			hasLoadedOnceRef.current = true;
 		} catch (err) {
-			notify('err', err instanceof Error ? err.message : 'Failed to load env vars');
+			const msg = err instanceof Error ? err.message : 'Failed to load env vars';
+			setLoadError(msg);
+			notify('err', msg);
 		} finally {
 			setLoading(false);
+			setRefreshing(false);
 		}
 	};
 
+	const loadRef = useRef(load);
+	loadRef.current = load;
+
 	useEffect(() => {
+		hasLoadedOnceRef.current = false;
 		setRevealedValues({});
 		void load();
 	}, [serviceId]);
+
+	useUniversalRefresh(() => trackRefresh(() => loadRef.current(), 'panel:environment'));
 
 	const handleAddSingle = async (e: React.FormEvent) => {
 		e.preventDefault();
@@ -189,182 +210,177 @@ export function EnvEditor({
 	return (
 		<div className="space-y-5">
 			{envDirtySince && (
-				<div className="flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-[var(--accent-orange)]/35 bg-[var(--accent-orange)]/10 px-5 py-3.5 text-(--text)">
-					<div className="flex items-center gap-2.5 text-xs text-[var(--accent-orange)]">
-						<AlertTriangle className="h-4 w-4 shrink-0" />
-						<span>Environment variables changed since last deploy — redeploy to inject the updated values.</span>
-					</div>
-					{onRedeploy && (
-						<Button size="sm" className="rounded-full" onClick={onRedeploy}>
-							<Rocket className="h-3.5 w-3.5" /> Redeploy
-						</Button>
-					)}
-				</div>
+				<Alert
+					variant="warning"
+					size="sm"
+					description="Environment variables changed since last deploy — redeploy to inject the updated values."
+					action={
+						onRedeploy ? (
+							<Button size="sm" shape="pill" onClick={onRedeploy}>
+								<Rocket className="h-3.5 w-3.5" /> Redeploy
+							</Button>
+						) : undefined
+					}
+				/>
 			)}
 
 			{/* Add Environment Variable Card */}
-			<form onSubmit={handleAddSingle} className="rounded-3xl border border-(--border)/12 bg-(--foreground)/65 p-5 sm:p-6 shadow-sm backdrop-blur-md space-y-4">
-				<div className="flex flex-wrap items-center justify-between gap-3">
-					<div>
-						<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-							<KeyRound className="h-4 w-4 text-(--accent)" /> Environment Variables
-						</h3>
-						<p className="text-xs text-(--text-muted) mt-0.5">Encrypted at rest — paste a full .env block into KEY for instant bulk import.</p>
-					</div>
+			<Card
+				title="Environment Variables"
+				description="Encrypted at rest — paste a full .env block into KEY for instant bulk import."
+				icon={<KeyRound className="h-4 w-4 text-(--accent)" />}
+				headerActions={
 					<div className="flex items-center gap-1.5">
-						<Button type="button" size="sm" variant="secondary" className="rounded-full" onClick={() => setShowImport(true)}>
+						<Button type="button" size="sm" variant="secondary" shape="pill" onClick={() => setShowImport(true)}>
 							<Upload className="h-3.5 w-3.5" /> Import .env
 						</Button>
-						<Button type="button" size="sm" variant="secondary" className="rounded-full" onClick={handleExport}>
+						<Button type="button" size="sm" variant="secondary" shape="pill" onClick={handleExport}>
 							<Download className="h-3.5 w-3.5" /> Export .env
 						</Button>
 					</div>
-				</div>
+				}
+			>
+				<form onSubmit={handleAddSingle} className="space-y-4">
+					<div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+						<div className="md:col-span-4">
+							<Input label="Key" value={newKey} onChange={(e) => setNewKey(e.target.value)} onPaste={handlePasteIntoKey} placeholder="KEY (or paste .env)" className="font-mono" />
+						</div>
+						<div className="md:col-span-4">
+							<Input label="Value" value={newValue} onChange={(e) => setNewValue(e.target.value)} placeholder="Value" type={newSecret ? 'password' : 'text'} className="font-mono" />
+						</div>
+						<div className="md:col-span-2 space-y-1.5">
+							<label className="text-xs font-semibold text-(--text-muted)">Scope</label>
+							<Selector
+								value={newScope}
+								onChange={(v) => setNewScope(v as EnvScope)}
+								options={[
+									{ value: 'both', label: 'Build + Runtime' },
+									{ value: 'runtime', label: 'Runtime' },
+									{ value: 'build', label: 'Build' },
+								]}
+							/>
+						</div>
+						<div className="md:col-span-2">
+							<Button type="submit" size="md" shape="pill" className="w-full" disabled={saving || !newKey.trim()} loading={saving}>
+								<Plus className="h-4 w-4" /> Add
+							</Button>
+						</div>
+					</div>
 
-				<div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-					<div className="md:col-span-4 space-y-1">
-						<label className="text-[11px] font-semibold text-(--text-muted)">Key</label>
-						<Input value={newKey} onChange={(e) => setNewKey(e.target.value)} onPaste={handlePasteIntoKey} placeholder="KEY (or paste .env)" className="font-mono" />
-					</div>
-					<div className="md:col-span-4 space-y-1">
-						<label className="text-[11px] font-semibold text-(--text-muted)">Value</label>
-						<Input value={newValue} onChange={(e) => setNewValue(e.target.value)} placeholder="Value" type={newSecret ? 'password' : 'text'} className="font-mono" />
-					</div>
-					<div className="md:col-span-2 space-y-1">
-						<label className="text-[11px] font-semibold text-(--text-muted)">Scope</label>
-						<Selector
-							value={newScope}
-							onChange={(v) => setNewScope(v as EnvScope)}
-							options={[
-								{ value: 'both', label: 'Build + Runtime' },
-								{ value: 'runtime', label: 'Runtime' },
-								{ value: 'build', label: 'Build' },
-							]}
-						/>
-					</div>
-					<div className="md:col-span-2 flex items-end">
-						<Button type="submit" size="md" className="w-full rounded-full" disabled={saving || !newKey.trim()} loading={saving}>
-							<Plus className="h-4 w-4" /> Add
-						</Button>
-					</div>
-				</div>
-
-				<div className="pt-1">
 					<Toggle
 						checked={newSecret}
 						onCheckedChange={setNewSecret}
 						label="Encrypted secret"
 						description="Mask value in the UI and decrypt only when explicitly revealed or injected at deploy time."
 					/>
-				</div>
-			</form>
+				</form>
+			</Card>
 
-			{/* Variables Table Card */}
-			<div className="rounded-3xl border border-(--border)/12 bg-(--foreground)/65 shadow-sm backdrop-blur-md overflow-hidden">
-				<div tabIndex={0} role="region" aria-label="Environment variables" className="overflow-x-auto focus:outline-none">
-					<table className="w-full border-collapse text-left text-xs">
-						<thead className="sticky top-0 z-10 border-b border-(--border)/12 bg-(--foreground)/85 backdrop-blur-md">
-							<tr className="text-[11px] font-semibold uppercase tracking-wider text-(--text-muted)">
-								<th scope="col" className="py-3 pl-5 pr-3">
-									Key
-								</th>
-								<th scope="col" className="px-3 py-3">
-									Value
-								</th>
-								<th scope="col" className="px-3 py-3">
-									Scope
-								</th>
-								<th scope="col" className="py-3 pl-3 pr-5 text-right">
-									Actions
-								</th>
-							</tr>
-						</thead>
-						<tbody className="divide-y divide-(--border)/10">
-							{loading ? (
-								<tr>
-									<td colSpan={4} className="py-10 text-center text-xs text-(--text-muted)">
-										Loading variables...
-									</td>
-								</tr>
-							) : vars.length === 0 ? (
-								<tr>
-									<td colSpan={4} className="py-12 text-center text-xs text-(--text-muted)">
-										No environment variables yet. Add one above or paste a <code>.env</code> block into Key.
-									</td>
-								</tr>
-							) : (
-								vars.map((v) => {
-									const revealed = revealedValues[v.id];
-									const displayVal = revealed !== undefined ? revealed : v.value;
-									return (
-										<tr key={v.id} className="transition hover:bg-(--foreground)/45">
-											<th scope="row" className="py-3.5 pl-5 pr-3 font-normal whitespace-nowrap">
-												<div className="inline-flex items-center gap-2">
-													<span className="font-mono text-xs font-bold text-(--text)">{v.key}</span>
-													{v.secret && <Lock className="h-3 w-3 text-(--accent)" />}
-												</div>
-											</th>
-											<td className="px-3 py-3.5 max-w-md">
-												<span className="block truncate rounded-lg border border-(--border)/10 bg-(--background)/50 px-2.5 py-1 font-mono text-xs text-(--text-muted)">
-													{displayVal || '(empty)'}
-												</span>
-											</td>
-											<td className="px-3 py-3.5 whitespace-nowrap">
-												<Badge variant={v.scope === 'both' ? 'accent' : 'muted'}>{SCOPE_LABELS[v.scope] || v.scope}</Badge>
-											</td>
-											<td className="py-3.5 pl-3 pr-5 text-right whitespace-nowrap">
-												<div className="inline-flex items-center justify-end gap-1">
-													{v.secret && (
-														<button
-															type="button"
-															onClick={() => void handleToggleReveal(v)}
-															title={revealed !== undefined ? 'Hide value' : 'Reveal secret'}
-															className="cursor-pointer rounded-full p-1.5 text-(--text-muted) transition hover:bg-(--background)/60 hover:text-(--text)"
-														>
-															{revealed !== undefined ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-														</button>
-													)}
-													<button
-														type="button"
-														onClick={() => void handleCopy(v)}
-														title="Copy value"
-														className="cursor-pointer rounded-full p-1.5 text-(--text-muted) transition hover:bg-(--background)/60 hover:text-(--text)"
-													>
-														{copiedId === v.id ? <Check className="h-3.5 w-3.5 text-[var(--accent-green)]" /> : <Copy className="h-3.5 w-3.5" />}
-													</button>
-													<button
-														type="button"
-														onClick={() => void handleDelete(v)}
-														title="Delete variable"
-														className="cursor-pointer rounded-full p-1.5 text-(--text-muted) transition hover:bg-(--background)/60 hover:text-[var(--accent-red)]"
-													>
-														<Trash2 className="h-3.5 w-3.5" />
-													</button>
-												</div>
-											</td>
-										</tr>
-									);
-								})
-							)}
-						</tbody>
-					</table>
-				</div>
-			</div>
+			{/* Variables Table (Loading -> Error -> Empty -> Table) */}
+			<LoadingState
+				loading={loading}
+				refreshing={refreshing}
+				error={
+					loadError ? (
+						<ErrorState
+							layout="compact"
+							title="Failed to load environment variables"
+							description={loadError}
+							blame="server"
+							onRetry={() => void load()}
+						/>
+					) : null
+				}
+				isEmpty={vars.length === 0}
+				empty={
+					<EmptyState
+						icon={<KeyRound className="h-6 w-6" />}
+						title="No environment variables yet"
+						description="Add one above or paste a .env block directly into the Key field."
+					/>
+				}
+			>
+				<Table size="sm" stickyHeader hoverable ariaLabel="Environment variables">
+					<TableHead>
+						<TableRow>
+							<TableHeader>Key</TableHeader>
+							<TableHeader>Value</TableHeader>
+							<TableHeader>Scope</TableHeader>
+							<TableHeader align="right">Actions</TableHeader>
+						</TableRow>
+					</TableHead>
+					<TableBody>
+						{(loading && vars.length === 0
+							? ([
+									{ id: '__p1', key: 'DATABASE_URL', value: '••••••••••••••••••••', scope: 'both', secret: true },
+									{ id: '__p2', key: 'NODE_ENV', value: 'production', scope: 'runtime', secret: false },
+									{ id: '__p3', key: 'PORT', value: '3000', scope: 'runtime', secret: false },
+								] as EnvVariableView[])
+							: vars
+						).map((v) => {
+							const revealed = revealedValues[v.id];
+							const displayVal = revealed !== undefined ? revealed : v.value;
+							return (
+								<TableRow key={v.id}>
+									<TableRowHeader className="whitespace-nowrap">
+										<div className="inline-flex items-center gap-2">
+											<span className="font-mono text-xs font-bold text-(--text)">{v.key}</span>
+											{v.secret && <Lock className="h-3 w-3 text-(--accent)" />}
+										</div>
+									</TableRowHeader>
+									<TableCell className="max-w-md">
+										<span className="block truncate rounded-lg border border-(--border)/10 bg-(--background)/50 px-2.5 py-1 font-mono text-xs text-(--text-muted)">
+											{displayVal || '(empty)'}
+										</span>
+									</TableCell>
+									<TableCell className="whitespace-nowrap">
+										<Badge variant={v.scope === 'both' ? 'accent' : 'muted'}>{SCOPE_LABELS[v.scope] || v.scope}</Badge>
+									</TableCell>
+									<TableCell align="right" className="whitespace-nowrap">
+										<div className="inline-flex items-center justify-end gap-1">
+											{v.secret && (
+												<Button
+													type="button"
+													size="icon-xs"
+													variant="secondary"
+													ghost
+													shape="pill"
+													onClick={() => void handleToggleReveal(v)}
+													title={revealed !== undefined ? 'Hide value' : 'Reveal secret'}
+												>
+													{revealed !== undefined ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+												</Button>
+											)}
+											<Button type="button" size="icon-xs" variant="secondary" ghost shape="pill" onClick={() => void handleCopy(v)} title="Copy value">
+												{copiedId === v.id ? <Check className="h-3.5 w-3.5 text-[var(--accent-green)]" /> : <Copy className="h-3.5 w-3.5" />}
+											</Button>
+											<Button type="button" size="icon-xs" variant="danger" ghost shape="pill" onClick={() => void handleDelete(v)} title="Delete variable">
+												<Trash2 className="h-3.5 w-3.5" />
+											</Button>
+										</div>
+									</TableCell>
+								</TableRow>
+							);
+						})}
+					</TableBody>
+				</Table>
+			</LoadingState>
 
 			<Modal open={showImport} onClose={() => setShowImport(false)} title="Import .env" subtitle="Paste your .env file contents below.">
 				<div className="space-y-4">
-					<textarea
+					<Input
+						variant="textarea"
 						value={importText}
 						onChange={(e) => setImportText(e.target.value)}
 						rows={8}
 						placeholder={'API_KEY="sk-..."\nNODE_ENV=production'}
-						className="w-full rounded-2xl border border-(--border)/15 bg-(--background)/65 p-3.5 text-xs font-mono text-(--text) focus:outline-none focus:border-(--accent)"
+						className="font-mono text-xs"
 					/>
 					<div className="flex justify-end gap-2">
-						<Button type="button" size="sm" variant="ghost" className="rounded-full" onClick={() => setShowImport(false)}>
+						<Button type="button" size="sm" ghost shape="pill" onClick={() => setShowImport(false)}>
 							Cancel
 						</Button>
-						<Button type="button" size="sm" className="rounded-full" disabled={saving || !importText.trim()} loading={saving} onClick={handleBulkImport}>
+						<Button type="button" size="sm" shape="pill" disabled={saving || !importText.trim()} loading={saving} onClick={handleBulkImport}>
 							Import Variables
 						</Button>
 					</div>

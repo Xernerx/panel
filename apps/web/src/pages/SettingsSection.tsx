@@ -4,13 +4,10 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
 	ArrowLeft,
 	ArrowRight,
-	CheckCircle2,
 	Cloud,
 	Copy,
 	Download,
 	ExternalLink,
-	Eye,
-	EyeOff,
 	GitBranch,
 	Globe,
 	Link2,
@@ -38,9 +35,10 @@ import type {
 	PulseLinkStatus,
 	ServiceDomain,
 } from '@xernerx/panel-shared';
+import { useDirtyTracker, useRefresh, useUniversalRefresh } from '@xernerx/react-providers';
+import { Badge, Button, Card, Heading, Input, Selector, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableRowHeader, Toggle } from '@xernerx/react-ui';
+import { Alert, EmptyState, ErrorState, LoadingState, PreventLossConfirmation, Tabs, type TabItem } from '@xernerx/react-components';
 import { useDialog } from '../components/suite/DialogProvider';
-import { useOptionalToast } from '@xernerx/react-providers';
-import { Badge, Button, Input, PreventLossConfirmation, Toggle } from '@xernerx/react-ui';
 import { apiFetch } from '../lib/api';
 import { UsersSection } from './UsersSection';
 
@@ -66,9 +64,6 @@ interface ServerPortEntry {
 	conflict: boolean;
 }
 
-const SETTINGS_CARD_CLASS = 'rounded-3xl border border-(--border)/12 bg-(--foreground)/65 p-5 sm:p-6 shadow-sm backdrop-blur-md';
-const SECONDARY_BTN_CLASS = 'bg-(--background)/70 hover:bg-(--background) border-(--border)/15';
-
 export function SettingsSection({
 	currentUser,
 	canManageUsers,
@@ -85,11 +80,15 @@ export function SettingsSection({
 	onStatusChange: () => void;
 }) {
 	const dialog = useDialog();
-	const { remind } = useOptionalToast();
+	const { trackRefresh } = useRefresh();
 	const showUsersTab = Boolean(canManageUsers && currentUser);
 	const [subTab, setSubTab] = useState<SettingsSubTab>(canManageSettings || !showUsersTab ? 'general' : 'users');
 	const [pulse, setPulse] = useState<PulseLinkStatus | null>(null);
 	const [headless, setHeadless] = useState<PulseHeadlessStatus | null>(null);
+	const [loadingSettings, setLoadingSettings] = useState(canManageSettings);
+	const [refreshingSettings, setRefreshingSettings] = useState(false);
+	const [loadError, setLoadError] = useState<string | null>(null);
+	const hasLoadedSettingsRef = useRef(false);
 	const [settingsName, setSettingsName] = useState('');
 	const [cloudflareDomain, setCloudflareDomain] = useState('');
 	const [savedGeneral, setSavedGeneral] = useState<{ serverName: string; cloudflareDomain: string; customProxyOverride: boolean } | null>(null);
@@ -98,7 +97,6 @@ export function SettingsSection({
 	// Server-wide Default Git PAT state
 	const [hasDefaultGitToken, setHasDefaultGitToken] = useState(false);
 	const [defaultGitTokenInput, setDefaultGitTokenInput] = useState('');
-	const [showDefaultGitToken, setShowDefaultGitToken] = useState(false);
 	const [defaultGitUsername, setDefaultGitUsername] = useState('');
 	const [savedGitUsername, setSavedGitUsername] = useState('');
 	const [savingGitPat, setSavingGitPat] = useState(false);
@@ -291,7 +289,6 @@ export function SettingsSection({
 						window.location.reload();
 						return;
 					}
-					// Daemon still building — refresh live update log & check if build finished without restart
 					try {
 						const st = await apiFetch<{ update: UpdateStatusPayload }>('/api/v1/system/update');
 						if (!cancelled) {
@@ -341,7 +338,16 @@ export function SettingsSection({
 	};
 
 	const load = async () => {
-		if (!canManageSettings) return;
+		if (!canManageSettings) {
+			setLoadingSettings(false);
+			return;
+		}
+		if (hasLoadedSettingsRef.current) {
+			setRefreshingSettings(true);
+		} else {
+			setLoadingSettings(true);
+		}
+		setLoadError(null);
 		try {
 			const [res, sys, cfRes, domOverview] = await Promise.all([
 				apiFetch<{ pulse: PulseLinkStatus; headless: PulseHeadlessStatus }>('/api/v1/pulse/status'),
@@ -351,6 +357,7 @@ export function SettingsSection({
 					() => null
 				),
 			]);
+			hasLoadedSettingsRef.current = true;
 			setPulse(res.pulse);
 			setHeadless(res.headless);
 			if (domOverview) {
@@ -385,7 +392,12 @@ export function SettingsSection({
 			setCfNewTunnelName((prev) => prev || (resolvedName ? `xernerx-${resolvedName.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}` : 'xernerx-panel'));
 			setPanelPublicUrl((prev) => prev || (sys?.settings?.cloudflareDomain ? `https://${sys.settings.cloudflareDomain}` : ''));
 		} catch (err) {
-			notify('err', err instanceof Error ? err.message : 'Failed to load settings');
+			const msg = err instanceof Error ? err.message : 'Failed to load settings';
+			setLoadError(msg);
+			notify('err', msg);
+		} finally {
+			setLoadingSettings(false);
+			setRefreshingSettings(false);
 		}
 	};
 
@@ -478,6 +490,12 @@ export function SettingsSection({
 		void loadUpdateStatus(false);
 		void loadHeadlessUpdateStatus();
 	}, [canManageSettings, loadHeadlessUpdateStatus]);
+
+	const refreshSettingsRef = useRef<() => Promise<void>>(async () => {});
+	refreshSettingsRef.current = async () => {
+		await Promise.all([load(), loadUpdateStatus(false), loadHeadlessUpdateStatus()]);
+	};
+	useUniversalRefresh(() => trackRefresh(() => refreshSettingsRef.current(), 'panel:settings'), canManageSettings);
 
 	useEffect(() => {
 		if (!canManageSettings && showUsersTab && subTab !== 'users') {
@@ -593,33 +611,30 @@ export function SettingsSection({
 
 	const isDirectDnsDirty = Boolean(
 		subTab === 'domains' &&
-			cfStatus?.configured &&
+			cfStatus?.hasApiToken &&
 			(cfDirectDnsEnabled !== Boolean(cfStatus.directDnsEnabled) || cfPublicIpOverride.trim() !== (cfStatus.publicIpOverride || '').trim())
 	);
 
-	const saveDirectDnsRef = useRef<() => void>(() => {});
-	saveDirectDnsRef.current = () => {
-		void (async () => {
-			setCfDirectDnsBusy(true);
-			try {
-				const res = await apiFetch<{ status: CloudflareTunnelStatus }>('/api/v1/cloudflare/direct-dns', {
-					method: 'PATCH',
-					body: JSON.stringify({
-						directDnsEnabled: cfDirectDnsEnabled,
-						publicIpOverride: cfPublicIpOverride.trim() || null,
-					}),
-				});
-				setCfStatus(res.status);
-				setCfDirectDnsEnabled(Boolean(res.status.directDnsEnabled));
-				setCfPublicIpOverride(res.status.publicIpOverride || '');
-				notify('ok', res.status.directDnsEnabled ? `Direct DNS enabled (${res.status.effectivePublicIp || 'IP pending'})` : 'Direct DNS disabled');
-			} catch (err) {
-				notify('err', err instanceof Error ? err.message : 'Failed to update Direct DNS settings');
-			} finally {
-				setCfDirectDnsBusy(false);
-			}
-		})();
-	};
+	const saveDirectDns = useCallback(async () => {
+		setCfDirectDnsBusy(true);
+		try {
+			const res = await apiFetch<{ status: CloudflareTunnelStatus }>('/api/v1/cloudflare/direct-dns', {
+				method: 'PATCH',
+				body: JSON.stringify({
+					enabled: cfDirectDnsEnabled,
+					publicIpOverride: cfPublicIpOverride.trim() || null,
+				}),
+			});
+			setCfStatus(res.status);
+			setCfDirectDnsEnabled(Boolean(res.status.directDnsEnabled));
+			setCfPublicIpOverride(res.status.publicIpOverride || '');
+			notify('ok', res.status.directDnsEnabled ? `Direct DNS enabled (${res.status.effectivePublicIp || 'IP pending'})` : 'Direct DNS saved');
+		} catch (err) {
+			notify('err', err instanceof Error ? err.message : 'Failed to save Direct DNS settings');
+		} finally {
+			setCfDirectDnsBusy(false);
+		}
+	}, [cfDirectDnsEnabled, cfPublicIpOverride, notify]);
 
 	const resetDirectDns = useCallback(() => {
 		if (!cfStatus) return;
@@ -646,7 +661,6 @@ export function SettingsSection({
 			setDefaultGitUsername(nextUser);
 			setSavedGitUsername(nextUser);
 			setDefaultGitTokenInput('');
-			setShowDefaultGitToken(false);
 			onStatusChange();
 			notify('ok', payload.defaultGitToken ? 'Default Git PAT saved (encrypted)' : 'Default Git settings saved');
 		} catch (err) {
@@ -702,9 +716,7 @@ export function SettingsSection({
 		}
 	};
 
-	const isGitPatDirty = Boolean(
-		subTab === 'general' && (defaultGitTokenInput.trim().length > 0 || defaultGitUsername.trim() !== savedGitUsername.trim())
-	);
+	const isGitPatDirty = Boolean(subTab === 'general' && (defaultGitTokenInput.trim().length > 0 || defaultGitUsername.trim() !== savedGitUsername.trim()));
 
 	const resetGitPatSettings = useCallback(() => {
 		setDefaultGitTokenInput('');
@@ -714,44 +726,70 @@ export function SettingsSection({
 
 	const anySettingsDirty = isGeneralDirty || isDirectDnsDirty || isGitPatDirty;
 
-	useEffect(() => {
-		if (isGeneralDirty && isGitPatDirty) {
-			remind(
-				true,
-				() => {
-					void saveGeneralSettings();
-					void saveGitPatSettings();
-				},
-				() => {
-					resetGeneralSettings();
-					resetGitPatSettings();
-				},
-				savingGeneral || savingGitPat
-			);
-		} else if (isGeneralDirty) {
-			remind(true, () => void saveGeneralSettings(), resetGeneralSettings, savingGeneral);
-		} else if (isGitPatDirty) {
-			remind(true, () => void saveGitPatSettings(), resetGitPatSettings, savingGitPat);
-		} else if (isDirectDnsDirty) {
-			remind(true, () => saveDirectDnsRef.current(), resetDirectDns, cfDirectDnsBusy);
-		} else {
-			remind(false);
-		}
-		return () => remind(false);
-	}, [
-		isGeneralDirty,
-		isGitPatDirty,
-		isDirectDnsDirty,
-		savingGeneral,
-		savingGitPat,
-		cfDirectDnsBusy,
-		remind,
-		saveGeneralSettings,
-		saveGitPatSettings,
-		resetGeneralSettings,
-		resetGitPatSettings,
-		resetDirectDns,
-	]);
+	const saveGeneralRef = useRef(saveGeneralSettings);
+	saveGeneralRef.current = saveGeneralSettings;
+	const saveGitPatRef = useRef(saveGitPatSettings);
+	saveGitPatRef.current = saveGitPatSettings;
+	const saveDirectDnsRef = useRef(saveDirectDns);
+	saveDirectDnsRef.current = saveDirectDns;
+
+	useDirtyTracker({
+		id: 'server-settings-general',
+		isDirty: isGeneralDirty,
+		saving: savingGeneral,
+		label: 'Server identity',
+		onSave: () => saveGeneralRef.current(),
+		onReset: resetGeneralSettings,
+	});
+
+	useDirtyTracker({
+		id: 'server-settings-git-pat',
+		isDirty: isGitPatDirty,
+		saving: savingGitPat,
+		label: 'Git PAT',
+		onSave: () => saveGitPatRef.current(),
+		onReset: resetGitPatSettings,
+	});
+
+	useDirtyTracker({
+		id: 'server-settings-direct-dns',
+		isDirty: isDirectDnsDirty,
+		saving: cfDirectDnsBusy,
+		label: 'Direct DNS',
+		onSave: () => saveDirectDnsRef.current(),
+		onReset: resetDirectDns,
+	});
+
+	const settingsTabs: TabItem[] = [
+		...(canManageSettings
+			? [
+					{ id: 'general', label: 'General', icon: <Server className="h-3.5 w-3.5" /> },
+					{
+						id: 'domains',
+						label: 'Domains',
+						icon: <Globe className="h-3.5 w-3.5" />,
+						badge: cfStatus?.configured ? (
+							<span
+								className={`h-1.5 w-1.5 rounded-full ${cfStatus.containerStatus === 'running' ? 'bg-[var(--accent-green)]' : 'bg-[var(--accent-orange)]'}`}
+								title={`cloudflared: ${cfStatus.containerStatus}`}
+							/>
+						) : undefined,
+					},
+					{
+						id: 'pulse',
+						label: 'Pulse',
+						icon: <Radio className="h-3.5 w-3.5" />,
+						badge: pulse?.linked ? (
+							<span
+								className={`h-1.5 w-1.5 rounded-full ${pulse.connected ? 'bg-[var(--accent-green)]' : 'bg-[var(--accent-orange)]'}`}
+								title={pulse.connected ? 'Connected to Pulse' : 'Reconnecting to Pulse'}
+							/>
+						) : undefined,
+					},
+				]
+			: []),
+		...(showUsersTab ? [{ id: 'users', label: 'Users', icon: <Users className="h-3.5 w-3.5" /> }] : []),
+	];
 
 	return (
 		<div className="space-y-5">
@@ -759,14 +797,12 @@ export function SettingsSection({
 			{/* Back + Title + Panel Updates (right) */}
 			<div className="flex flex-wrap items-center justify-between gap-3">
 				<div className="flex items-center gap-3">
-					<button
-						type="button"
-						onClick={onBack}
-						className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-(--text-muted) transition hover:bg-(--foreground)/50 hover:text-(--text)"
-					>
+					<Button size="icon-sm" variant="secondary" shape="pill" ghost onClick={onBack} title="Back">
 						<ArrowLeft className="h-4 w-4" />
-					</button>
-					<h2 className="text-base font-bold text-(--text)">Server Settings</h2>
+					</Button>
+					<Heading as="h1" size="sm">
+						Server Settings
+					</Heading>
 				</div>
 
 				{canManageSettings && (
@@ -793,7 +829,7 @@ export function SettingsSection({
 						<Button
 							size="sm"
 							variant="secondary"
-							className={SECONDARY_BTN_CLASS}
+							shape="pill"
 							disabled={checkingUpdate || applyingUpdate}
 							title="Check for Updates"
 							onClick={() => void loadUpdateStatus(true)}
@@ -804,7 +840,7 @@ export function SettingsSection({
 							<Button
 								size="sm"
 								variant={updateInfo.updateAvailable ? 'primary' : 'secondary'}
-								className={updateInfo.updateAvailable ? '' : SECONDARY_BTN_CLASS}
+								shape="pill"
 								loading={applyingUpdate}
 								onClick={() => void triggerPanelUpdate(!updateInfo.updateAvailable)}
 							>
@@ -818,7 +854,7 @@ export function SettingsSection({
 
 			{canManageSettings && (updateInfo?.error || (updateInfo?.lastLog && (applyingUpdate || updateInfo.updating))) && (
 				<div className="space-y-2">
-					{updateInfo?.error && <div className="text-xs text-[var(--accent-red)] font-mono">{updateInfo.error}</div>}
+					{updateInfo?.error && <Alert variant="danger" size="sm" description={updateInfo.error} />}
 					{updateInfo?.lastLog && (applyingUpdate || updateInfo.updating) && (
 						<pre className="rounded-2xl border border-(--border)/12 bg-(--background)/70 p-3 font-mono text-[11px] text-(--text-muted) max-h-40 overflow-auto whitespace-pre-wrap">
 							{updateInfo.lastLog}
@@ -828,94 +864,34 @@ export function SettingsSection({
 			)}
 
 			{/* Underline Tabs */}
-			{showTabs && (
-				<div className="flex flex-wrap gap-5 border-b border-(--border)/12">
-					{canManageSettings && (
-						<>
-							<button
-								type="button"
-								onClick={() => setSubTab('general')}
-								className={`relative inline-flex cursor-pointer items-center gap-1.5 pb-2.5 text-xs font-semibold transition ${
-									subTab === 'general' ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
-								}`}
-							>
-								<Server className={`h-3.5 w-3.5 ${subTab === 'general' ? 'text-(--accent)' : ''}`} />
-								<span>General</span>
-								{subTab === 'general' && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-(--accent)" />}
-							</button>
-
-							<button
-								type="button"
-								onClick={() => setSubTab('domains')}
-								className={`relative inline-flex cursor-pointer items-center gap-1.5 pb-2.5 text-xs font-semibold transition ${
-									subTab === 'domains' ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
-								}`}
-							>
-								<Globe className={`h-3.5 w-3.5 ${subTab === 'domains' ? 'text-(--accent)' : ''}`} />
-								<span>Domains</span>
-								{cfStatus?.configured && (
-									<span
-										className={`h-1.5 w-1.5 rounded-full ${cfStatus.containerStatus === 'running' ? 'bg-[var(--accent-green)]' : 'bg-[var(--accent-orange)]'}`}
-										title={`cloudflared: ${cfStatus.containerStatus}`}
-									/>
-								)}
-								{subTab === 'domains' && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-(--accent)" />}
-							</button>
-
-							<button
-								type="button"
-								onClick={() => setSubTab('pulse')}
-								className={`relative inline-flex cursor-pointer items-center gap-1.5 pb-2.5 text-xs font-semibold transition ${
-									subTab === 'pulse' ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
-								}`}
-							>
-								<Radio className={`h-3.5 w-3.5 ${subTab === 'pulse' ? 'text-(--accent)' : ''}`} />
-								<span>Pulse</span>
-								{pulse?.linked && (
-									<span
-										className={`h-1.5 w-1.5 rounded-full ${pulse.connected ? 'bg-[var(--accent-green)]' : 'bg-[var(--accent-orange)]'}`}
-										title={pulse.connected ? 'Connected to Pulse' : 'Reconnecting to Pulse'}
-									/>
-								)}
-								{subTab === 'pulse' && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-(--accent)" />}
-							</button>
-						</>
-					)}
-					{showUsersTab && (
-						<button
-							type="button"
-							onClick={() => setSubTab('users')}
-							className={`relative inline-flex cursor-pointer items-center gap-1.5 pb-2.5 text-xs font-semibold transition ${
-								subTab === 'users' ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
-							}`}
-						>
-							<Users className={`h-3.5 w-3.5 ${subTab === 'users' ? 'text-(--accent)' : ''}`} />
-							<span>Users</span>
-							{subTab === 'users' && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-(--accent)" />}
-						</button>
-					)}
-				</div>
-			)}
+			{showTabs && <Tabs variant="underline" size="sm" activeTab={subTab} onChange={(id) => setSubTab(id as SettingsSubTab)} tabs={settingsTabs} />}
 
 			{showUsersTab && subTab === 'users' && currentUser ? (
 				<UsersSection currentUser={currentUser} notify={notify} />
-			) : subTab === 'domains' && canManageSettings ? (
+			) : (
+				<LoadingState
+					loading={loadingSettings}
+					refreshing={refreshingSettings}
+					error={
+						loadError ? (
+							<ErrorState title="Failed to load server settings" description={loadError} blame="server" onRetry={() => void load()} />
+						) : null
+					}
+				>
+					{subTab === 'domains' && canManageSettings ? (
 				<div className="space-y-4">
 					{/* All Active Domains across services */}
-					<div className={`${SETTINGS_CARD_CLASS} space-y-3`}>
-						<div className="flex flex-wrap items-center justify-between gap-2">
-							<div>
-								<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-									<Globe className="h-4 w-4 text-(--accent)" /> Active Domains
-								</h3>
-								<p className="text-xs text-(--text-muted) mt-0.5">All public hostnames routed on this server (Panel UI :4060 + every service).</p>
-							</div>
+					<Card
+						title="Active Domains"
+						description="All public hostnames routed on this server (Panel UI :4060 + every service)."
+						icon={<Globe className="h-4 w-4 text-(--accent)" />}
+						headerActions={
 							<div className="flex items-center gap-2">
 								{!panelHostEntry && !editingPanelHost && (
 									<Button
 										size="sm"
 										variant="secondary"
-										className={SECONDARY_BTN_CLASS}
+										shape="pill"
 										onClick={() => {
 											setPanelHostInput(cloudflareDomain || '');
 											setEditingPanelHost(true);
@@ -926,312 +902,336 @@ export function SettingsSection({
 								)}
 								<Badge variant="muted">{allDomains.length + (panelHostEntry ? 1 : 0)}</Badge>
 							</div>
-						</div>
-
-						{editingPanelHost && (
-							<form
-								onSubmit={async (e) => {
-									e.preventDefault();
-									setPanelHostBusy(true);
-									try {
-										const clean = panelHostInput.trim();
-										await apiFetch<{ status: CloudflareTunnelStatus }>('/api/v1/cloudflare/panel-host', {
-											method: 'PATCH',
-											body: JSON.stringify({ hostname: clean || null }),
-										});
-										setEditingPanelHost(false);
-										onStatusChange();
-										await load();
-										notify('ok', clean ? `Panel domain routed to :4060 (${clean})` : 'Panel domain removed');
-									} catch (err) {
-										notify('err', err instanceof Error ? err.message : 'Failed to save Panel domain');
-									} finally {
-										setPanelHostBusy(false);
-									}
-								}}
-								className="rounded-2xl border border-(--border)/12 bg-(--background)/55 p-3.5 space-y-2.5"
-							>
-								<div className="flex flex-wrap items-center justify-between gap-2">
-									<label className="text-[11px] font-semibold text-(--text-muted)">Panel UI Domain</label>
-									<Badge variant="accent">→ port 4060</Badge>
-								</div>
-								<div className="flex flex-wrap items-center gap-2">
-									<Input
-										autoFocus
-										value={panelHostInput}
-										onChange={(e) => setPanelHostInput(e.target.value)}
-										placeholder="e.g. panel.yourdomain.com"
-										className="flex-1 min-w-[220px] font-mono"
-									/>
-									<Button type="submit" size="sm" loading={panelHostBusy}>
-										<Save className="h-3.5 w-3.5" /> Save
-									</Button>
-									<Button
-										type="button"
-										size="sm"
-										variant="secondary"
-										className={SECONDARY_BTN_CLASS}
-										disabled={panelHostBusy}
-										onClick={() => setEditingPanelHost(false)}
+						}
+					>
+						<div className="space-y-3">
+							{editingPanelHost && (
+								<Card variant="recessed" size="sm">
+									<form
+										onSubmit={async (e) => {
+											e.preventDefault();
+											setPanelHostBusy(true);
+											try {
+												const clean = panelHostInput.trim();
+												await apiFetch<{ status: CloudflareTunnelStatus }>('/api/v1/cloudflare/panel-host', {
+													method: 'PATCH',
+													body: JSON.stringify({ hostname: clean || null }),
+												});
+												setEditingPanelHost(false);
+												onStatusChange();
+												await load();
+												notify('ok', clean ? `Panel domain routed to :4060 (${clean})` : 'Panel domain removed');
+											} catch (err) {
+												notify('err', err instanceof Error ? err.message : 'Failed to save Panel domain');
+											} finally {
+												setPanelHostBusy(false);
+											}
+										}}
+										className="space-y-2.5"
 									>
-										Cancel
-									</Button>
-								</div>
-								<p className="text-[11px] text-(--text-muted)">
-									{cfStatus?.configured
-										? 'Automatically updates the Cloudflare CNAME & Tunnel ingress rule pointing to http://host.docker.internal:4060.'
-										: 'Saves the Panel UI hostname for port 4060. Configure a Cloudflare Tunnel below to auto-route HTTPS traffic.'}
-								</p>
-							</form>
-						)}
-
-						{!panelHostEntry && allDomains.length === 0 && !editingPanelHost ? (
-							<div className="py-4 text-xs text-(--text-muted)">
-								No domains configured yet. Set a Panel domain (:4060) above or add domains from any service&apos;s Domains tab.
-							</div>
-						) : (
-							<div className="divide-y divide-(--border)/10">
-								{panelHostEntry && (
-									<div className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-										<div className="min-w-0 flex flex-wrap items-center gap-2">
-											<span
-												className={`h-2 w-2 shrink-0 rounded-full ${panelHostEntry.mode === 'external' ? 'bg-[var(--accent-orange)]' : 'bg-[#22c55e]'}`}
+										<div className="flex flex-wrap items-center justify-between gap-2">
+											<label className="text-[11px] font-semibold text-(--text-muted)">Panel UI Domain</label>
+											<Badge variant="accent">→ port 4060</Badge>
+										</div>
+										<div className="flex flex-wrap items-center gap-2">
+											<Input
+												autoFocus
+												value={panelHostInput}
+												onChange={(e) => setPanelHostInput(e.target.value)}
+												placeholder="e.g. panel.yourdomain.com"
+												className="flex-1 min-w-[220px] font-mono"
 											/>
-											<a
-												href={`https://${panelHostEntry.hostname}`}
-												target="_blank"
-												rel="noreferrer"
-												className="inline-flex items-center gap-1 font-mono font-semibold text-(--text) hover:text-(--accent)"
-											>
-												{panelHostEntry.hostname}
-												<ExternalLink className="h-3 w-3 opacity-60" />
-											</a>
-											<ArrowRight className="h-3 w-3 shrink-0 text-(--text-muted)/60" />
-											<span className="font-mono font-bold text-(--accent)">:{panelHostEntry.port}/tcp</span>
-											<ArrowRight className="h-3 w-3 shrink-0 text-(--text-muted)/60" />
-											<span className="font-semibold text-(--text)">Xernerx Panel UI</span>
-											<Badge variant="muted">{panelHostEntry.mode === 'external' ? 'External / Proxy' : 'Tunnel'}</Badge>
+											<Button type="submit" size="sm" shape="pill" loading={panelHostBusy}>
+												<Save className="h-3.5 w-3.5" /> Save
+											</Button>
+											<Button type="button" size="sm" variant="secondary" shape="pill" disabled={panelHostBusy} onClick={() => setEditingPanelHost(false)}>
+												Cancel
+											</Button>
 										</div>
-										<div className="flex items-center gap-1">
-											<button
-												type="button"
-												title="Edit Panel domain"
-												onClick={() => {
-													setPanelHostInput(panelHostEntry.hostname);
-													setEditingPanelHost(true);
-												}}
-												className="cursor-pointer rounded-lg p-1.5 text-(--text-muted) transition hover:text-(--accent)"
-											>
-												<Pencil className="h-3.5 w-3.5" />
-											</button>
-											<button
-												type="button"
-												title="Remove Panel domain"
-												onClick={async () => {
-													const ok = await dialog.confirm({
-														title: 'Remove Panel Domain',
-														message: `Remove "${panelHostEntry.hostname}" from Panel UI (:${panelHostEntry.port})?`,
-														confirmLabel: 'Remove',
-													});
-													if (!ok) return;
-													try {
-														await apiFetch('/api/v1/cloudflare/panel-host', {
-															method: 'PATCH',
-															body: JSON.stringify({ hostname: null }),
-														});
-														onStatusChange();
-														await load();
-														notify('ok', `Removed ${panelHostEntry.hostname}`);
-													} catch (err) {
-														notify('err', err instanceof Error ? err.message : 'Failed to remove Panel domain');
-													}
-												}}
-												className="cursor-pointer rounded-lg p-1.5 text-(--text-muted) transition hover:text-[var(--accent-red)]"
-											>
-												<Trash2 className="h-3.5 w-3.5" />
-											</button>
-										</div>
-									</div>
-								)}
-								{allDomains.map((d) => {
-									const isDns = d.mode === 'dns';
-									const targetPort = isDns ? d.hostPort || d.containerPort : d.containerPort;
-									const connectAddr = isDns ? (d.srv ? d.hostname : `${d.hostname}:${targetPort}`) : `https://${d.hostname}${d.pathPrefix || ''}`;
-									return (
-										<div key={d.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-											<div className="min-w-0 flex flex-wrap items-center gap-2">
-												<span
-													className={`h-2 w-2 shrink-0 rounded-full ${
-														!d.enabled
-															? 'bg-(--text-muted)/40'
-															: d.status === 'active'
-																? 'bg-[#22c55e]'
-																: d.status === 'error'
-																	? 'bg-[var(--accent-red)]'
-																	: 'bg-[var(--accent-orange)]'
-													}`}
-												/>
-												{isDns ? (
-													<button
-														type="button"
-														onClick={() => {
-															void navigator.clipboard.writeText(connectAddr);
-															notify('ok', `Copied ${connectAddr}`);
-														}}
-														className="inline-flex cursor-pointer items-center gap-1 font-mono font-semibold text-(--text) hover:text-(--accent)"
-													>
-														{connectAddr}
-														<Copy className="h-3 w-3 opacity-60" />
-													</button>
-												) : (
-													<a
-														href={connectAddr}
-														target="_blank"
-														rel="noreferrer"
-														className="inline-flex items-center gap-1 font-mono font-semibold text-(--text) hover:text-(--accent)"
-													>
-														{d.hostname}
-														{d.pathPrefix || ''}
-														<ExternalLink className="h-3 w-3 opacity-60" />
-													</a>
-												)}
-												<ArrowRight className="h-3 w-3 shrink-0 text-(--text-muted)/60" />
-												<span className="font-mono font-bold text-(--accent)">
-													:{targetPort}/{d.protocol}
-												</span>
-												<ArrowRight className="h-3 w-3 shrink-0 text-(--text-muted)/60" />
-												<span className="font-semibold text-(--text)">
-													{d.projectName} / {d.serviceName}
-												</span>
-												<Badge variant={isDns ? 'muted' : 'accent'}>{isDns ? 'Direct DNS' : 'Tunnel'}</Badge>
-											</div>
-											<button
-												type="button"
-												title="Remove domain"
-												onClick={async () => {
-													const ok = await dialog.confirm({
-														title: 'Remove Domain',
-														message: `Remove "${d.hostname}" from ${d.projectName} / ${d.serviceName}?`,
-														confirmLabel: 'Remove',
-													});
-													if (!ok) return;
-													try {
-														await apiFetch(`/api/v1/services/${d.serviceId}/domains/${d.id}`, { method: 'DELETE' });
-														notify('ok', `Removed ${d.hostname}`);
-														await load();
-													} catch (err) {
-														notify('err', err instanceof Error ? err.message : 'Failed to remove domain');
-													}
-												}}
-												className="cursor-pointer rounded-lg p-1.5 text-(--text-muted) transition hover:text-[var(--accent-red)]"
-											>
-												<Trash2 className="h-3.5 w-3.5" />
-											</button>
-										</div>
-									);
-								})}
-							</div>
-						)}
-					</div>
+										<p className="text-[11px] text-(--text-muted)">
+											{cfStatus?.configured
+												? 'Automatically updates the Cloudflare CNAME & Tunnel ingress rule pointing to http://host.docker.internal:4060.'
+												: 'Saves the Panel UI hostname for port 4060. Configure a Cloudflare Tunnel below to auto-route HTTPS traffic.'}
+										</p>
+									</form>
+								</Card>
+							)}
+
+							{!panelHostEntry && allDomains.length === 0 && !editingPanelHost ? (
+								<EmptyState
+									ghost
+									size="sm"
+									icon={<Globe className="h-5 w-5" />}
+									title="No domains configured yet"
+									description="Set a Panel domain (:4060) above or add domains from any service's Domains tab."
+								/>
+							) : (
+								<Table size="sm" hoverable ghost ariaLabel="Active domains">
+									<TableHead>
+										<TableRow>
+											<TableHeader>Domain</TableHeader>
+											<TableHeader>Port</TableHeader>
+											<TableHeader>Target</TableHeader>
+											<TableHeader>Mode</TableHeader>
+											<TableHeader align="right">Actions</TableHeader>
+										</TableRow>
+									</TableHead>
+									<TableBody>
+										{panelHostEntry && (
+											<TableRow>
+												<TableRowHeader className="whitespace-nowrap">
+													<div className="inline-flex items-center gap-2">
+														<span
+															className={`h-2 w-2 shrink-0 rounded-full ${panelHostEntry.mode === 'external' ? 'bg-[var(--accent-orange)]' : 'bg-[#22c55e]'}`}
+														/>
+														<a
+															href={`https://${panelHostEntry.hostname}`}
+															target="_blank"
+															rel="noreferrer"
+															className="inline-flex items-center gap-1 font-mono font-semibold text-(--text) hover:text-(--accent)"
+														>
+															{panelHostEntry.hostname}
+															<ExternalLink className="h-3 w-3 opacity-60" />
+														</a>
+													</div>
+												</TableRowHeader>
+												<TableCell className="font-mono font-bold text-(--accent) whitespace-nowrap">:{panelHostEntry.port}/tcp</TableCell>
+												<TableCell className="font-semibold text-(--text) whitespace-nowrap">Xernerx Panel UI</TableCell>
+												<TableCell className="whitespace-nowrap">
+													<Badge variant="muted">{panelHostEntry.mode === 'external' ? 'External / Proxy' : 'Tunnel'}</Badge>
+												</TableCell>
+												<TableCell align="right" className="whitespace-nowrap">
+													<div className="inline-flex items-center gap-1">
+														<Button
+															size="icon-xs"
+															variant="secondary"
+															ghost
+															title="Edit Panel domain"
+															onClick={() => {
+																setPanelHostInput(panelHostEntry.hostname);
+																setEditingPanelHost(true);
+															}}
+														>
+															<Pencil className="h-3.5 w-3.5" />
+														</Button>
+														<Button
+															size="icon-xs"
+															variant="danger"
+															ghost
+															title="Remove Panel domain"
+															onClick={async () => {
+																const ok = await dialog.confirm({
+																	title: 'Remove Panel Domain',
+																	message: `Remove "${panelHostEntry.hostname}" from Panel UI (:${panelHostEntry.port})?`,
+																	confirmLabel: 'Remove',
+																});
+																if (!ok) return;
+																try {
+																	await apiFetch('/api/v1/cloudflare/panel-host', {
+																		method: 'PATCH',
+																		body: JSON.stringify({ hostname: null }),
+																	});
+																	onStatusChange();
+																	await load();
+																	notify('ok', `Removed ${panelHostEntry.hostname}`);
+																} catch (err) {
+																	notify('err', err instanceof Error ? err.message : 'Failed to remove Panel domain');
+																}
+															}}
+														>
+															<Trash2 className="h-3.5 w-3.5" />
+														</Button>
+													</div>
+												</TableCell>
+											</TableRow>
+										)}
+										{allDomains.map((d) => {
+											const isDns = d.mode === 'dns';
+											const targetPort = isDns ? d.hostPort || d.containerPort : d.containerPort;
+											const connectAddr = isDns ? (d.srv ? d.hostname : `${d.hostname}:${targetPort}`) : `https://${d.hostname}${d.pathPrefix || ''}`;
+											return (
+												<TableRow key={d.id}>
+													<TableRowHeader className="whitespace-nowrap">
+														<div className="inline-flex items-center gap-2">
+															<span
+																className={`h-2 w-2 shrink-0 rounded-full ${
+																	!d.enabled
+																		? 'bg-(--text-muted)/40'
+																		: d.status === 'active'
+																			? 'bg-[#22c55e]'
+																			: d.status === 'error'
+																				? 'bg-[var(--accent-red)]'
+																				: 'bg-[var(--accent-orange)]'
+																}`}
+															/>
+															{isDns ? (
+																<button
+																	type="button"
+																	onClick={() => {
+																		void navigator.clipboard.writeText(connectAddr);
+																		notify('ok', `Copied ${connectAddr}`);
+																	}}
+																	className="inline-flex cursor-pointer items-center gap-1 font-mono font-semibold text-(--text) hover:text-(--accent)"
+																>
+																	{connectAddr}
+																	<Copy className="h-3 w-3 opacity-60" />
+																</button>
+															) : (
+																<a
+																	href={connectAddr}
+																	target="_blank"
+																	rel="noreferrer"
+																	className="inline-flex items-center gap-1 font-mono font-semibold text-(--text) hover:text-(--accent)"
+																>
+																	{d.hostname}
+																	{d.pathPrefix || ''}
+																	<ExternalLink className="h-3 w-3 opacity-60" />
+																</a>
+															)}
+														</div>
+													</TableRowHeader>
+													<TableCell className="font-mono font-bold text-(--accent) whitespace-nowrap">
+														:{targetPort}/{d.protocol}
+													</TableCell>
+													<TableCell className="font-semibold text-(--text) whitespace-nowrap">
+														{d.projectName} / {d.serviceName}
+													</TableCell>
+													<TableCell className="whitespace-nowrap">
+														<Badge variant={isDns ? 'muted' : 'accent'}>{isDns ? 'Direct DNS' : 'Tunnel'}</Badge>
+													</TableCell>
+													<TableCell align="right" className="whitespace-nowrap">
+														<Button
+															size="icon-xs"
+															variant="danger"
+															ghost
+															title="Remove domain"
+															onClick={async () => {
+																const ok = await dialog.confirm({
+																	title: 'Remove Domain',
+																	message: `Remove "${d.hostname}" from ${d.projectName} / ${d.serviceName}?`,
+																	confirmLabel: 'Remove',
+																});
+																if (!ok) return;
+																try {
+																	await apiFetch(`/api/v1/services/${d.serviceId}/domains/${d.id}`, { method: 'DELETE' });
+																	notify('ok', `Removed ${d.hostname}`);
+																	await load();
+																} catch (err) {
+																	notify('err', err instanceof Error ? err.message : 'Failed to remove domain');
+																}
+															}}
+														>
+															<Trash2 className="h-3.5 w-3.5" />
+														</Button>
+													</TableCell>
+												</TableRow>
+											);
+										})}
+									</TableBody>
+								</Table>
+							)}
+						</div>
+					</Card>
 
 					{/* Used Ports overview across the server */}
-					<div className={`${SETTINGS_CARD_CLASS} space-y-3`}>
-						<div className="flex flex-wrap items-center justify-between gap-2">
-							<div>
-								<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-									<Network className="h-4 w-4 text-(--accent)" /> Used Ports
-								</h3>
-								<p className="text-xs text-(--text-muted) mt-0.5">Routing chain from public domain to host port and target service.</p>
-							</div>
-							<Badge variant="muted">{allPorts.length}</Badge>
-						</div>
-
-						<div className="divide-y divide-(--border)/10">
-							{allPorts.map((p, idx) => {
-								const matchedDomains: Array<{ label: string; href?: string }> = [];
-								if (p.kind === 'system' && panelHostEntry && p.hostPort === panelHostEntry.port) {
-									matchedDomains.push({ label: panelHostEntry.hostname, href: `https://${panelHostEntry.hostname}` });
-								} else if (p.kind === 'service' && p.serviceId) {
-									for (const d of allDomains) {
-										if (d.serviceId !== p.serviceId) continue;
-										const matchesPort =
-											d.mode === 'dns' ? (d.hostPort || d.containerPort) === p.hostPort : d.containerPort === p.containerPort || d.hostPort === p.hostPort;
-										if (matchesPort) {
-											matchedDomains.push({
-												label: d.hostname,
-												href: d.mode === 'dns' ? undefined : `https://${d.hostname}${d.pathPrefix || ''}`,
-											});
+					<Card
+						title="Used Ports"
+						description="Routing chain from public domain to host port and target service."
+						icon={<Network className="h-4 w-4 text-(--accent)" />}
+						headerActions={<Badge variant="muted">{allPorts.length}</Badge>}
+					>
+						<Table size="sm" hoverable ghost ariaLabel="Used ports">
+							<TableHead>
+								<TableRow>
+									<TableHeader>Domain</TableHeader>
+									<TableHeader>Port</TableHeader>
+									<TableHeader>Service</TableHeader>
+									<TableHeader align="right">Type</TableHeader>
+								</TableRow>
+							</TableHead>
+							<TableBody>
+								{allPorts.map((p, idx) => {
+									const matchedDomains: Array<{ label: string; href?: string }> = [];
+									if (p.kind === 'system' && panelHostEntry && p.hostPort === panelHostEntry.port) {
+										matchedDomains.push({ label: panelHostEntry.hostname, href: `https://${panelHostEntry.hostname}` });
+									} else if (p.kind === 'service' && p.serviceId) {
+										for (const d of allDomains) {
+											if (d.serviceId !== p.serviceId) continue;
+											const matchesPort =
+												d.mode === 'dns' ? (d.hostPort || d.containerPort) === p.hostPort : d.containerPort === p.containerPort || d.hostPort === p.hostPort;
+											if (matchesPort) {
+												matchedDomains.push({
+													label: d.hostname,
+													href: d.mode === 'dns' ? undefined : `https://${d.hostname}${d.pathPrefix || ''}`,
+												});
+											}
 										}
 									}
-								}
 
-								return (
-									<div
-										key={`${p.hostPort}-${p.protocol}-${p.serviceId || p.label}-${idx}`}
-										className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-									>
-										<div className="min-w-0 flex flex-wrap items-center gap-2">
-											{matchedDomains.length > 0 ? (
-												<div className="flex flex-wrap items-center gap-1.5">
-													{matchedDomains.map((md) =>
-														md.href ? (
-															<a
-																key={md.label}
-																href={md.href}
-																target="_blank"
-																rel="noreferrer"
-																className="inline-flex items-center gap-1 font-mono font-semibold text-(--text) hover:text-(--accent)"
-															>
-																{md.label}
-																<ExternalLink className="h-3 w-3 opacity-60" />
-															</a>
-														) : (
-															<span key={md.label} className="font-mono font-semibold text-(--text)">
-																{md.label}
-															</span>
-														)
-													)}
-												</div>
-											) : (
-												<span className="font-mono text-(--text-muted)/60">local</span>
-											)}
-											<ArrowRight className="h-3 w-3 shrink-0 text-(--text-muted)/60" />
-											<span className="font-mono font-bold text-(--accent)">
+									return (
+										<TableRow key={`${p.hostPort}-${p.protocol}-${p.serviceId || p.label}-${idx}`}>
+											<TableRowHeader>
+												{matchedDomains.length > 0 ? (
+													<div className="flex flex-wrap items-center gap-1.5">
+														{matchedDomains.map((md) =>
+															md.href ? (
+																<a
+																	key={md.label}
+																	href={md.href}
+																	target="_blank"
+																	rel="noreferrer"
+																	className="inline-flex items-center gap-1 font-mono font-semibold text-(--text) hover:text-(--accent)"
+																>
+																	{md.label}
+																	<ExternalLink className="h-3 w-3 opacity-60" />
+																</a>
+															) : (
+																<span key={md.label} className="font-mono font-semibold text-(--text)">
+																	{md.label}
+																</span>
+															)
+														)}
+													</div>
+												) : (
+													<span className="font-mono text-(--text-muted)/60">local</span>
+												)}
+											</TableRowHeader>
+											<TableCell className="font-mono font-bold text-(--accent) whitespace-nowrap">
 												:{p.hostPort}/{p.protocol}
 												{p.kind === 'service' && p.containerPort !== p.hostPort ? ` (:${p.containerPort})` : ''}
-											</span>
-											<ArrowRight className="h-3 w-3 shrink-0 text-(--text-muted)/60" />
-											<span className="font-semibold text-(--text) truncate">{p.label}</span>
-										</div>
-										<div className="flex items-center gap-2 font-mono text-[11px] text-(--text-muted)">
-											<span>{p.kind === 'system' ? 'system' : 'service'}</span>
-											{p.conflict && <Badge variant="orange">Conflict</Badge>}
-										</div>
-									</div>
-								);
-							})}
-						</div>
-					</div>
+											</TableCell>
+											<TableCell className="font-semibold text-(--text)">{p.label}</TableCell>
+											<TableCell align="right" className="whitespace-nowrap">
+												<div className="inline-flex items-center gap-2 font-mono text-[11px] text-(--text-muted)">
+													<span>{p.kind === 'system' ? 'system' : 'service'}</span>
+													{p.conflict && <Badge variant="orange">Conflict</Badge>}
+												</div>
+											</TableCell>
+										</TableRow>
+									);
+								})}
+							</TableBody>
+						</Table>
+					</Card>
 
 					{/* Cloudflare Tunnels (Zero-Traefik) */}
-					<div className={`${SETTINGS_CARD_CLASS} space-y-4`}>
-						<div className="flex flex-wrap items-center justify-between gap-3">
-							<div>
-								<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-									<Cloud className="h-4 w-4 text-(--accent)" /> Cloudflare Tunnels
-								</h3>
-								<p className="text-xs text-(--text-muted) mt-0.5">
-									Route public HTTPS domains directly to Docker services via one managed <code>xernerx-cloudflared</code> container — no Traefik or open router
-									ports.
-								</p>
-							</div>
-							{cfStatus && (
+					<Card
+						title="Cloudflare Tunnels"
+						description={
+							<>
+								Route public HTTPS domains directly to Docker services via one managed <code>xernerx-cloudflared</code> container — no Traefik or open router
+								ports.
+							</>
+						}
+						icon={<Cloud className="h-4 w-4 text-(--accent)" />}
+						headerActions={
+							cfStatus ? (
 								<Badge variant={cfStatus.configured && cfStatus.containerStatus === 'running' ? 'green' : cfStatus.configured ? 'orange' : 'muted'}>
 									{cfStatus.configured ? `cloudflared: ${cfStatus.containerStatus}` : 'Not configured'}
 								</Badge>
-							)}
-						</div>
-
+							) : undefined
+						}
+					>
 						{cfStatus?.configured && !cfEditing ? (
 							<div className="space-y-3">
 								<div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -1268,7 +1268,7 @@ export function SettingsSection({
 									<Button
 										size="sm"
 										variant="secondary"
-										className={SECONDARY_BTN_CLASS}
+										shape="pill"
 										loading={cfBusy}
 										onClick={async () => {
 											setCfBusy(true);
@@ -1288,7 +1288,7 @@ export function SettingsSection({
 									<Button
 										size="sm"
 										variant="secondary"
-										className={SECONDARY_BTN_CLASS}
+										shape="pill"
 										loading={cfBusy}
 										onClick={async () => {
 											setCfBusy(true);
@@ -1305,12 +1305,13 @@ export function SettingsSection({
 									>
 										<Play className="h-3.5 w-3.5" /> Restart Tunnel
 									</Button>
-									<Button size="sm" variant="secondary" className={SECONDARY_BTN_CLASS} disabled={cfBusy} onClick={() => void handleCfOpenReconfigure()}>
+									<Button size="sm" variant="secondary" shape="pill" disabled={cfBusy} onClick={() => void handleCfOpenReconfigure()}>
 										Reconfigure
 									</Button>
 									<Button
 										size="sm"
 										variant="danger"
+										shape="pill"
 										disabled={cfBusy}
 										onClick={async () => {
 											const ok = await dialog.confirm({
@@ -1341,64 +1342,50 @@ export function SettingsSection({
 								<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
 									<div className="space-y-1">
 										<label className="text-[11px] font-semibold text-(--text-muted)">Cloudflare Account</label>
-										<select
+										<Selector
 											value={cfAccountId}
-											onChange={(e) => {
-												setCfAccountId(e.target.value);
+											onChange={(val) => {
+												setCfAccountId(val);
 												setCfSelectedTunnelId('');
 											}}
-											className="h-10 w-full rounded-2xl border border-(--border)/15 bg-(--background)/80 px-3 text-sm text-(--text) outline-none focus:border-(--accent)"
-										>
-											{cfAccounts.map((a) => (
-												<option key={a.id} value={a.id}>
-													{a.name}
-												</option>
-											))}
-										</select>
+											options={cfAccounts.map((a) => ({ value: a.id, label: a.name }))}
+										/>
 									</div>
 									<div className="space-y-1">
 										<label className="text-[11px] font-semibold text-(--text-muted)">Default Domain Zone</label>
-										<select
+										<Selector
 											value={cfDefaultZoneId}
-											onChange={(e) => setCfDefaultZoneId(e.target.value)}
-											className="h-10 w-full rounded-2xl border border-(--border)/15 bg-(--background)/80 px-3 font-mono text-sm text-(--text) outline-none focus:border-(--accent)"
-										>
-											{cfZones.map((z) => (
-												<option key={z.id} value={z.id}>
-													{z.name}
-												</option>
-											))}
-										</select>
+											onChange={setCfDefaultZoneId}
+											options={cfZones.map((z) => ({ value: z.id, label: z.name }))}
+											toggleClassName="font-mono"
+										/>
 									</div>
 									<div className="space-y-1">
 										<label className="text-[11px] font-semibold text-(--text-muted)">Tunnel</label>
-										<select
+										<Selector
 											value={cfSelectedTunnelId}
-											onChange={(e) => setCfSelectedTunnelId(e.target.value)}
-											className="h-10 w-full rounded-2xl border border-(--border)/15 bg-(--background)/80 px-3 text-sm text-(--text) outline-none focus:border-(--accent)"
-										>
-											<option value="">+ Create new tunnel automatically</option>
-											{(cfTunnelsByAccount[cfAccountId] || []).map((t) => (
-												<option key={t.id} value={t.id}>
-													Existing: {t.name} ({t.status || 'active'})
-												</option>
-											))}
-										</select>
+											onChange={setCfSelectedTunnelId}
+											options={[
+												{ value: '', label: '+ Create new tunnel automatically' },
+												...(cfTunnelsByAccount[cfAccountId] || []).map((t) => ({
+													value: t.id,
+													label: `Existing: ${t.name} (${t.status || 'active'})`,
+												})),
+											]}
+										/>
 									</div>
 									{!cfSelectedTunnelId && (
-										<div className="space-y-1">
-											<label className="text-[11px] font-semibold text-(--text-muted)">New Tunnel Name</label>
-											<Input
-												value={cfNewTunnelName}
-												onChange={(e) => setCfNewTunnelName(e.target.value)}
-												placeholder="xernerx-my-server"
-												className="font-mono"
-											/>
-										</div>
-									)}
-									<div className="sm:col-span-2 space-y-1">
-										<label className="text-[11px] font-semibold text-(--text-muted)">Optional: Expose Panel UI (:4060) via this Tunnel</label>
 										<Input
+											label="New Tunnel Name"
+											value={cfNewTunnelName}
+											onChange={(e) => setCfNewTunnelName(e.target.value)}
+											placeholder="xernerx-my-server"
+											className="font-mono"
+										/>
+									)}
+									<div className="sm:col-span-2">
+										<Input
+											label="Optional: Expose Panel UI (:4060) via this Tunnel"
 											value={cfExposePanelHost}
 											onChange={(e) => setCfExposePanelHost(e.target.value)}
 											placeholder="e.g. panel.yourdomain.com (leave blank to skip)"
@@ -1407,10 +1394,10 @@ export function SettingsSection({
 									</div>
 								</div>
 								<div className="flex gap-2">
-									<Button type="button" size="sm" variant="secondary" className={SECONDARY_BTN_CLASS} onClick={() => setCfEditing(false)}>
+									<Button type="button" size="sm" variant="secondary" shape="pill" onClick={() => setCfEditing(false)}>
 										Cancel
 									</Button>
-									<Button type="submit" size="sm" loading={cfBusy}>
+									<Button type="submit" size="sm" shape="pill" loading={cfBusy}>
 										<Cloud className="h-3.5 w-3.5" /> {cfBusy ? 'Starting Tunnel...' : 'Save & Start Tunnel'}
 									</Button>
 								</div>
@@ -1419,14 +1406,14 @@ export function SettingsSection({
 							<form onSubmit={handleCfConnect} className="space-y-2.5">
 								<div className="flex flex-wrap gap-2">
 									<Input
+										variant="password"
 										required
-										type="password"
 										value={cfApiToken}
 										onChange={(e) => setCfApiToken(e.target.value)}
 										placeholder="Cloudflare API Token (encrypted in vault)"
 										className="flex-1 min-w-[240px] font-mono"
 									/>
-									<Button type="submit" size="sm" loading={cfBusy}>
+									<Button type="submit" size="sm" shape="pill" loading={cfBusy}>
 										<Link2 className="h-3.5 w-3.5" /> {cfBusy ? 'Verifying...' : 'Verify & Connect'}
 									</Button>
 								</div>
@@ -1435,101 +1422,84 @@ export function SettingsSection({
 								</p>
 							</form>
 						)}
-					</div>
+					</Card>
 
 					{/* Direct DNS (A-records for raw TCP/UDP) */}
 					{cfStatus?.hasApiToken && (
-						<form
-							onSubmit={async (e) => {
-								e.preventDefault();
-								setCfDirectDnsBusy(true);
-								try {
-									const res = await apiFetch<{ status: CloudflareTunnelStatus }>('/api/v1/cloudflare/direct-dns', {
-										method: 'PATCH',
-										body: JSON.stringify({
-											enabled: cfDirectDnsEnabled,
-											publicIpOverride: cfPublicIpOverride.trim() || null,
-										}),
-									});
-									setCfStatus(res.status);
-									setCfDirectDnsEnabled(Boolean(res.status.directDnsEnabled));
-									setCfPublicIpOverride(res.status.publicIpOverride || '');
-									notify('ok', 'Direct DNS settings saved');
-								} catch (err) {
-									notify('err', err instanceof Error ? err.message : 'Failed to save Direct DNS settings');
-								} finally {
-									setCfDirectDnsBusy(false);
-								}
-							}}
-							className={`${SETTINGS_CARD_CLASS} space-y-4`}
-						>
-							<div className="flex flex-wrap items-center justify-between gap-3">
-								<div>
-									<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-										<Globe className="h-4 w-4 text-(--accent)" /> Direct DNS (A-records &amp; SRV)
-									</h3>
-									<p className="text-xs text-(--text-muted) mt-0.5">
-										Create DNS-only (grey cloud) <code>A</code> and optional <code>SRV</code> records pointing directly to this server&apos;s public IP for raw
-										TCP/UDP services (e.g. Minecraft, Factorio, WireGuard).
-									</p>
-								</div>
+						<Card
+							title="Direct DNS (A-records & SRV)"
+							description={
+								<>
+									Create DNS-only (grey cloud) <code>A</code> and optional <code>SRV</code> records pointing directly to this server&apos;s public IP for raw
+									TCP/UDP services (e.g. Minecraft, Factorio, WireGuard).
+								</>
+							}
+							icon={<Globe className="h-4 w-4 text-(--accent)" />}
+							headerActions={
 								<Badge variant={cfStatus.directDnsEnabled && cfStatus.effectivePublicIp ? 'green' : 'muted'}>
 									{cfStatus.hasPublicNic ? 'Public NIC' : 'NAT / External IP'}
 								</Badge>
-							</div>
-
-							<Toggle
-								checked={cfDirectDnsEnabled}
-								onCheckedChange={setCfDirectDnsEnabled}
-								label="Enable Direct DNS (A-records) on this server"
-								description={
-									cfStatus.detectedPublicIp
-										? `Detected public IPv4: ${cfStatus.detectedPublicIp}${cfStatus.hasPublicNic ? ' (direct cloud interface)' : ' (detected via Cloudflare trace)'}`
-										: 'No public IPv4 auto-detected — enter an override IP below to enable.'
-								}
-							/>
-
-							<div className="max-w-md space-y-1">
-								<label className="text-[11px] font-semibold text-(--text-muted)">Public IPv4 Override (optional)</label>
-								<Input
-									value={cfPublicIpOverride}
-									onChange={(e) => setCfPublicIpOverride(e.target.value)}
-									placeholder={cfStatus.detectedPublicIp ? `Auto (${cfStatus.detectedPublicIp})` : 'e.g. 172.239.6.77'}
-									className="font-mono"
+							}
+						>
+							<form
+								onSubmit={(e) => {
+									e.preventDefault();
+									void saveDirectDns();
+								}}
+								className="space-y-4"
+							>
+								<Toggle
+									checked={cfDirectDnsEnabled}
+									onCheckedChange={setCfDirectDnsEnabled}
+									label="Enable Direct DNS (A-records) on this server"
+									description={
+										cfStatus.detectedPublicIp
+											? `Detected public IPv4: ${cfStatus.detectedPublicIp}${cfStatus.hasPublicNic ? ' (direct cloud interface)' : ' (detected via Cloudflare trace)'}`
+											: 'No public IPv4 auto-detected — enter an override IP below to enable.'
+									}
 								/>
-								{cfStatus.effectivePublicIp && (
-									<div className="text-[11px] font-mono text-(--text-muted)">
-										Active target IP: <span className="text-(--accent)">{cfStatus.effectivePublicIp}</span>
-									</div>
-								)}
-							</div>
 
-							<Button type="submit" size="sm" loading={cfDirectDnsBusy}>
-								<Save className="h-3.5 w-3.5" /> Save Direct DNS
-							</Button>
-						</form>
+								<div className="max-w-md space-y-1">
+									<Input
+										label="Public IPv4 Override (optional)"
+										value={cfPublicIpOverride}
+										onChange={(e) => setCfPublicIpOverride(e.target.value)}
+										placeholder={cfStatus.detectedPublicIp ? `Auto (${cfStatus.detectedPublicIp})` : 'e.g. 172.239.6.77'}
+										className="font-mono"
+									/>
+									{cfStatus.effectivePublicIp && (
+										<div className="text-[11px] font-mono text-(--text-muted)">
+											Active target IP: <span className="text-(--accent)">{cfStatus.effectivePublicIp}</span>
+										</div>
+									)}
+								</div>
+
+								<Button type="submit" size="sm" shape="pill" loading={cfDirectDnsBusy}>
+									<Save className="h-3.5 w-3.5" /> Save Direct DNS
+								</Button>
+							</form>
+						</Card>
 					)}
 				</div>
 			) : subTab === 'pulse' && canManageSettings ? (
 				<div className="space-y-4">
 					{/* Xernerx Pulse Master Link */}
-					<div className={`${SETTINGS_CARD_CLASS} space-y-4`}>
-						<div className="flex flex-wrap items-center justify-between gap-3">
-							<div>
-								<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-									<Cloud className="h-4 w-4 text-(--accent)" /> Xernerx Pulse Master Link
-								</h3>
-								<p className="text-xs text-(--text-muted) mt-0.5">
-									Connect this server to official Xernerx Pulse Cloud (<code>pulse.xernerx.com</code>) or run standalone locally.
-								</p>
-							</div>
-							{pulse && (
+					<Card
+						title="Xernerx Pulse Master Link"
+						description={
+							<>
+								Connect this server to official Xernerx Pulse Cloud (<code>pulse.xernerx.com</code>) or run standalone locally.
+							</>
+						}
+						icon={<Cloud className="h-4 w-4 text-(--accent)" />}
+						headerActions={
+							pulse ? (
 								<Badge variant={pulse.connected ? 'green' : pulse.linked ? 'orange' : 'muted'}>
 									{pulse.connected ? 'Connected' : pulse.linked ? 'Reconnecting' : 'Standalone'}
 								</Badge>
-							)}
-						</div>
-
+							) : undefined
+						}
+					>
 						{pulse?.linked ? (
 							<div className="space-y-3">
 								<div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
@@ -1558,7 +1528,7 @@ export function SettingsSection({
 									<Button
 										size="sm"
 										variant="secondary"
-										className={SECONDARY_BTN_CLASS}
+										shape="pill"
 										onClick={async () => {
 											await apiFetch('/api/v1/pulse/reconnect', { method: 'POST' });
 											notify('ok', 'Reconnecting to Pulse Relay...');
@@ -1570,6 +1540,7 @@ export function SettingsSection({
 									<Button
 										size="sm"
 										variant="danger"
+										shape="pill"
 										onClick={async () => {
 											const ok = await dialog.confirm({
 												title: 'Unlink from Pulse',
@@ -1591,9 +1562,9 @@ export function SettingsSection({
 							<form onSubmit={handlePulseLogin} className="space-y-3">
 								<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
 									<Input required value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Pulse username" />
-									<Input required type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Pulse password" />
+									<Input variant="password" required value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Pulse password" />
 								</div>
-								<Button type="submit" size="sm" loading={busy}>
+								<Button type="submit" size="sm" shape="pill" loading={busy}>
 									<Link2 className="h-3.5 w-3.5" /> {busy ? 'Signing in...' : 'Sign In & Link'}
 								</Button>
 							</form>
@@ -1601,50 +1572,47 @@ export function SettingsSection({
 							<form onSubmit={handlePulseEnroll} className="space-y-3">
 								<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
 									<Input required value={serverName} onChange={(e) => setServerName(e.target.value)} placeholder="Server display name" />
-									<select
+									<Selector
 										value={siteId}
-										onChange={(e) => setSiteId(e.target.value)}
-										className="h-10 rounded-2xl border border-(--border)/15 bg-(--background)/80 px-4 text-sm text-(--text) focus:border-(--accent) focus:outline-none"
-									>
-										<option value="">No Site (Cloud VPS / Standalone)</option>
-										{sites.map((s) => (
-											<option key={s.id} value={s.id}>
-												Site: {s.name}
-											</option>
-										))}
-									</select>
-									<Input
-										value={panelPublicUrl}
-										onChange={(e) => setPanelPublicUrl(e.target.value)}
-										placeholder="Optional direct Panel URL (e.g. https://panel.server.com)"
-										className="sm:col-span-2 font-mono"
+										onChange={setSiteId}
+										options={[
+											{ value: '', label: 'No Site (Cloud VPS / Standalone)' },
+											...sites.map((s) => ({ value: s.id, label: `Site: ${s.name}` })),
+										]}
 									/>
+									<div className="sm:col-span-2">
+										<Input
+											value={panelPublicUrl}
+											onChange={(e) => setPanelPublicUrl(e.target.value)}
+											placeholder="Optional direct Panel URL (e.g. https://panel.server.com)"
+											className="font-mono"
+										/>
+									</div>
 								</div>
-								<label className="inline-flex cursor-pointer items-center gap-2 text-xs text-(--text-muted)">
-									<input type="checkbox" checked={alsoEnrollHeadless} onChange={(e) => setAlsoEnrollHeadless(e.target.checked)} className="accent-(--accent)" />
-									Also enroll Pulse Headless companion (:4050) into the selected Site
-								</label>
+								<Toggle
+									variant="check"
+									checked={alsoEnrollHeadless}
+									onCheckedChange={setAlsoEnrollHeadless}
+									label="Also enroll Pulse Headless companion (:4050) into the selected Site"
+								/>
 								<div className="flex gap-2">
-									<Button type="button" size="sm" variant="secondary" className={SECONDARY_BTN_CLASS} onClick={() => setStep('login')}>
+									<Button type="button" size="sm" variant="secondary" shape="pill" onClick={() => setStep('login')}>
 										Back
 									</Button>
-									<Button type="submit" size="sm" loading={busy}>
+									<Button type="submit" size="sm" shape="pill" loading={busy}>
 										<Server className="h-3.5 w-3.5" /> {busy ? 'Connecting...' : 'Connect to Pulse'}
 									</Button>
 								</div>
 							</form>
 						)}
-					</div>
+					</Card>
 
 					{/* Pulse Headless Companion (:4050) */}
-					<div className={`${SETTINGS_CARD_CLASS} space-y-4`}>
-						<div className="flex flex-wrap items-center justify-between gap-3">
-							<div>
-								<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-									<Radio className="h-4 w-4 text-(--accent)" /> Pulse Headless Companion (:{headless?.port ?? 4050})
-								</h3>
-								<p className="text-xs text-(--text-muted) mt-0.5">Managed WOL-bridge, LAN scanner &amp; host agent for Pulse&apos;s Devices tab.</p>
-							</div>
+					<Card
+						title={`Pulse Headless Companion (:${headless?.port ?? 4050})`}
+						description="Managed WOL-bridge, LAN scanner & host agent for Pulse's Devices tab."
+						icon={<Radio className="h-4 w-4 text-(--accent)" />}
+						headerActions={
 							<div className="flex flex-wrap items-center gap-2">
 								{headlessUpdate?.version && (
 									<span className="font-mono text-xs text-(--text-muted)">
@@ -1670,15 +1638,15 @@ export function SettingsSection({
 									</Badge>
 								)}
 							</div>
-						</div>
-
+						}
+					>
 						{headless && (
 							<div className="space-y-3 text-xs">
 								<div className="flex flex-wrap items-center gap-2">
 									<Button
 										size="sm"
 										variant="secondary"
-										className={`${SECONDARY_BTN_CLASS} rounded-full`}
+										shape="pill"
 										disabled={checkingHeadlessUpdate || applyingHeadlessUpdate}
 										onClick={() => void loadHeadlessUpdateStatus()}
 									>
@@ -1688,7 +1656,7 @@ export function SettingsSection({
 										<Button
 											size="sm"
 											variant={headlessUpdate.updateAvailable ? 'primary' : 'secondary'}
-											className={`${headlessUpdate.updateAvailable ? '' : SECONDARY_BTN_CLASS} rounded-full`}
+											shape="pill"
 											loading={applyingHeadlessUpdate || headlessUpdate.updating}
 											onClick={() => void triggerHeadlessUpdate()}
 										>
@@ -1703,7 +1671,7 @@ export function SettingsSection({
 									<Button
 										size="sm"
 										variant="secondary"
-										className={`${SECONDARY_BTN_CLASS} rounded-full`}
+										shape="pill"
 										disabled={applyingHeadlessUpdate}
 										onClick={async () => {
 											await apiFetch('/api/v1/pulse/headless/restart', { method: 'POST' });
@@ -1713,18 +1681,13 @@ export function SettingsSection({
 									>
 										<RefreshCw className="h-3.5 w-3.5" /> Restart
 									</Button>
-									<a
-										href={headlessExternalUrl}
-										target="_blank"
-										rel="noreferrer"
-										className="inline-flex h-8 cursor-pointer items-center justify-center gap-2 rounded-full border border-(--border)/15 bg-(--background)/70 px-3 text-xs font-semibold text-(--text) backdrop-blur-md transition-all duration-150 hover:bg-(--background) active:scale-[0.98]"
-									>
+									<Button size="sm" variant="secondary" shape="pill" href={headlessExternalUrl} target="_blank" rel="noreferrer" linkIcon={false}>
 										<ExternalLink className="h-3.5 w-3.5" /> Open :{headless.port}
-									</a>
+									</Button>
 									{headless.state !== 'running' && (
 										<Button
 											size="sm"
-											className="rounded-full"
+											shape="pill"
 											onClick={async () => {
 												await apiFetch('/api/v1/pulse/headless/start', { method: 'POST' });
 												notify('ok', 'Installing / starting Pulse Headless on :4050...');
@@ -1738,44 +1701,33 @@ export function SettingsSection({
 								{headlessUpdate?.lastMessage && (applyingHeadlessUpdate || headlessUpdate.updating) && (
 									<div className="font-mono text-[11px] text-(--text-muted)">{headlessUpdate.lastMessage}</div>
 								)}
-								{headlessUpdate?.lastError && <div className="font-mono text-[11px] text-[var(--accent-red)]">{headlessUpdate.lastError}</div>}
-								{headless.lastError && <div className="text-[var(--accent-red)] font-mono">{headless.lastError}</div>}
+								{headlessUpdate?.lastError && <Alert variant="danger" size="sm" description={headlessUpdate.lastError} />}
+								{headless.lastError && <Alert variant="danger" size="sm" description={headless.lastError} />}
 							</div>
 						)}
-					</div>
+					</Card>
 				</div>
 			) : (
 				<div className="space-y-5">
 					<div className="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start">
 						{/* Identity & Location */}
-						<form
-							onSubmit={(e) => {
-								e.preventDefault();
-								void saveGeneralSettings();
-							}}
-							className={`${SETTINGS_CARD_CLASS} space-y-4`}
-						>
-							<div className="flex items-center justify-between gap-2">
-								<div>
-									<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-										<Globe className="h-4 w-4 text-(--accent)" /> Identity &amp; Location
-									</h3>
-									<p className="text-xs text-(--text-muted) mt-0.5">Server display name and panel domain routing.</p>
-								</div>
-							</div>
-							<div className="space-y-3.5">
-								<div className="space-y-1.5">
-									<label htmlFor="settings-server-name" className="text-xs font-semibold text-(--text-muted)">
-										Server Name
-									</label>
-									<Input
-										id="settings-server-name"
-										required
-										value={settingsName}
-										onChange={(e) => setSettingsName(e.target.value)}
-										placeholder="Server Name (e.g. three-dummi)"
-									/>
-								</div>
+						<Card title="Identity & Location" description="Server display name and panel domain routing." icon={<Globe className="h-4 w-4 text-(--accent)" />}>
+							<form
+								onSubmit={(e) => {
+									e.preventDefault();
+									void saveGeneralSettings();
+								}}
+								className="space-y-4"
+							>
+								<Input
+									id="settings-server-name"
+									label="Server Name"
+									required
+									value={settingsName}
+									onChange={(e) => setSettingsName(e.target.value)}
+									placeholder="Server Name (e.g. three-dummi)"
+								/>
+
 								<div className="space-y-1.5">
 									<div className="flex items-center justify-between gap-2">
 										<label htmlFor="settings-panel-domain" className="text-xs font-semibold text-(--text-muted)">
@@ -1795,7 +1747,7 @@ export function SettingsSection({
 											disabled
 											value={cfStatus.exposePanelHost}
 											placeholder="Managed via Cloudflare Tunnel"
-											className="font-mono opacity-65 cursor-not-allowed"
+											className="font-mono"
 										/>
 									) : (
 										<div className="space-y-2.5">
@@ -1805,7 +1757,7 @@ export function SettingsSection({
 												value={customProxyOverride ? cloudflareDomain : ''}
 												onChange={(e) => setCloudflareDomain(e.target.value)}
 												placeholder={customProxyOverride ? 'e.g. panel.yourdomain.com' : 'Managed via Cloudflare Tunnel'}
-												className={`font-mono ${!customProxyOverride ? 'opacity-65 cursor-not-allowed' : ''}`}
+												className="font-mono"
 											/>
 											<Toggle
 												checked={customProxyOverride}
@@ -1816,175 +1768,137 @@ export function SettingsSection({
 										</div>
 									)}
 								</div>
-							</div>
-							<div className="pt-1">
-								<Button type="submit" size="sm" className="rounded-full" loading={savingGeneral}>
+
+								<Button type="submit" size="sm" shape="pill" loading={savingGeneral}>
 									<Save className="h-3.5 w-3.5" /> Save
 								</Button>
-							</div>
-						</form>
+							</form>
+						</Card>
 
 						{/* Git Authentication (Default PAT) */}
-						<form
-							onSubmit={(e) => {
-								e.preventDefault();
-								void saveGitPatSettings();
-							}}
-							className={`${SETTINGS_CARD_CLASS} space-y-4`}
+						<Card
+							title="Git Authentication (Default PAT)"
+							description="Encrypted Personal Access Token used automatically for private repos unless a service overrides it."
+							icon={<GitBranch className="h-4 w-4 text-(--accent)" />}
+							headerActions={<Badge variant={hasDefaultGitToken ? 'green' : 'muted'}>{hasDefaultGitToken ? 'Configured' : 'Not set'}</Badge>}
 						>
-							<div className="flex items-start justify-between gap-2">
-								<div>
-									<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-										<GitBranch className="h-4 w-4 text-(--accent)" /> Git Authentication (Default PAT)
-									</h3>
-									<p className="text-xs text-(--text-muted) mt-0.5">
-										Encrypted Personal Access Token used automatically for private repos unless a service overrides it.
-									</p>
-								</div>
-								<Badge variant={hasDefaultGitToken ? 'green' : 'muted'}>{hasDefaultGitToken ? 'Configured' : 'Not set'}</Badge>
-							</div>
+							<form
+								onSubmit={(e) => {
+									e.preventDefault();
+									void saveGitPatSettings();
+								}}
+								className="space-y-4"
+							>
+								<Input
+									id="settings-git-pat"
+									variant="password"
+									label="Personal Access Token (PAT)"
+									autoComplete="off"
+									autoCorrect="off"
+									autoCapitalize="none"
+									spellCheck={false}
+									value={defaultGitTokenInput}
+									onChange={(e) => {
+										setDefaultGitTokenInput(e.target.value);
+										if (gitPatTestResult) setGitPatTestResult(null);
+									}}
+									placeholder={hasDefaultGitToken ? '•••••••••••• (saved — enter new token to replace)' : 'ghp_... or github_pat_...'}
+									className="font-mono"
+								/>
 
-							<div className="space-y-3.5">
-								<div className="space-y-1.5">
-									<label htmlFor="settings-git-pat" className="text-xs font-semibold text-(--text-muted)">
-										Personal Access Token (PAT)
-									</label>
-									<div className="relative">
-										<Input
-											id="settings-git-pat"
-											type={showDefaultGitToken ? 'text' : 'password'}
-											autoComplete="off"
-											autoCorrect="off"
-											autoCapitalize="none"
-											spellCheck={false}
-											value={defaultGitTokenInput}
-											onChange={(e) => {
-												setDefaultGitTokenInput(e.target.value);
-												if (gitPatTestResult) setGitPatTestResult(null);
-											}}
-											placeholder={hasDefaultGitToken ? '•••••••••••• (saved — enter new token to replace)' : 'ghp_... or github_pat_...'}
-											className="font-mono pr-10"
-										/>
-										<button
-											type="button"
-											aria-pressed={showDefaultGitToken}
-											aria-label={showDefaultGitToken ? 'Hide token' : 'Show token'}
-											onClick={() => setShowDefaultGitToken((v) => !v)}
-											className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer rounded-lg p-1 text-(--text-muted) transition hover:text-(--text)"
-										>
-											{showDefaultGitToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-										</button>
-									</div>
-								</div>
-
-								<div className="space-y-1.5">
-									<label htmlFor="settings-git-username" className="text-xs font-semibold text-(--text-muted)">
-										Git Username <span className="font-normal opacity-70">(optional — default: x-access-token)</span>
-									</label>
-									<Input
-										id="settings-git-username"
-										autoCorrect="off"
-										autoCapitalize="none"
-										spellCheck={false}
-										value={defaultGitUsername}
-										onChange={(e) => setDefaultGitUsername(e.target.value)}
-										placeholder="x-access-token (GitHub) or oauth2 (GitLab)"
-										className="font-mono"
-									/>
-								</div>
+								<Input
+									id="settings-git-username"
+									label="Git Username (optional — default: x-access-token)"
+									autoCorrect="off"
+									autoCapitalize="none"
+									spellCheck={false}
+									value={defaultGitUsername}
+									onChange={(e) => setDefaultGitUsername(e.target.value)}
+									placeholder="x-access-token (GitHub) or oauth2 (GitLab)"
+									className="font-mono"
+								/>
 
 								{gitPatTestResult && (
-									<div
-										role="status"
-										className={`flex items-center gap-2 rounded-2xl border px-3.5 py-2 text-xs font-mono ${
-											gitPatTestResult.ok
-												? 'border-[var(--accent-green)]/30 bg-[var(--accent-green)]/10 text-[var(--accent-green)]'
-												: 'border-[var(--accent-red)]/30 bg-[var(--accent-red)]/10 text-[var(--accent-red)]'
-										}`}
-									>
-										<CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-										<span className="truncate">{gitPatTestResult.text}</span>
-									</div>
+									<Alert variant={gitPatTestResult.ok ? 'success' : 'danger'} size="sm" description={gitPatTestResult.text} />
 								)}
-							</div>
 
-							<div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-								<div className="flex flex-wrap items-center gap-2">
-									<Button type="submit" size="sm" className="rounded-full" loading={savingGitPat} disabled={!isGitPatDirty}>
-										<Save className="h-3.5 w-3.5" /> Save PAT
-									</Button>
-									<Button
-										type="button"
-										size="sm"
-										variant="secondary"
-										className={`${SECONDARY_BTN_CLASS} rounded-full`}
-										loading={testingGitPat}
-										disabled={!hasDefaultGitToken && !defaultGitTokenInput.trim()}
-										onClick={() => void handleTestGitPat()}
-									>
-										Test GitHub PAT
-									</Button>
+								<div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+									<div className="flex flex-wrap items-center gap-2">
+										<Button type="submit" size="sm" shape="pill" loading={savingGitPat} disabled={!isGitPatDirty}>
+											<Save className="h-3.5 w-3.5" /> Save PAT
+										</Button>
+										<Button
+											type="button"
+											size="sm"
+											variant="secondary"
+											shape="pill"
+											loading={testingGitPat}
+											disabled={!hasDefaultGitToken && !defaultGitTokenInput.trim()}
+											onClick={() => void handleTestGitPat()}
+										>
+											Test GitHub PAT
+										</Button>
+									</div>
+									{hasDefaultGitToken && (
+										<Button type="button" size="sm" variant="danger" shape="pill" disabled={savingGitPat} onClick={() => void handleRemoveGitPat()}>
+											<Trash2 className="h-3.5 w-3.5" /> Remove
+										</Button>
+									)}
 								</div>
-								{hasDefaultGitToken && (
-									<Button type="button" size="sm" variant="danger" className="rounded-full" disabled={savingGitPat} onClick={() => void handleRemoveGitPat()}>
-										<Trash2 className="h-3.5 w-3.5" /> Remove
-									</Button>
-								)}
-							</div>
-						</form>
+							</form>
+						</Card>
 					</div>
 
 					{/* Local Password (only relevant for local accounts) */}
 					{currentUser?.authType === 'local' && (
-						<form
-							onSubmit={async (e) => {
-								e.preventDefault();
-								try {
-									await apiFetch('/api/v1/auth/change-password', {
-										method: 'POST',
-										body: JSON.stringify({ currentPassword, newPassword }),
-									});
-									setCurrentPassword('');
-									setNewPassword('');
-									notify('ok', 'Local password updated');
-								} catch (err) {
-									notify('err', err instanceof Error ? err.message : 'Password change failed');
-								}
-							}}
-							className={`${SETTINGS_CARD_CLASS} space-y-4`}
-						>
-							<div className="flex items-center gap-2">
-								<Shield className="h-4 w-4 text-(--accent)" />
-								<h3 className="text-sm font-bold text-(--text)">Local Password</h3>
-							</div>
-							<div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-								<div className="space-y-1.5">
-									<label htmlFor="settings-cur-pass" className="text-xs font-semibold text-(--text-muted)">
-										Current Password
-									</label>
-									<Input id="settings-cur-pass" required type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} placeholder="Current password" />
-								</div>
-								<div className="space-y-1.5">
-									<label htmlFor="settings-new-pass" className="text-xs font-semibold text-(--text-muted)">
-										New Password
-									</label>
+						<Card title="Local Password" icon={<Shield className="h-4 w-4 text-(--accent)" />}>
+							<form
+								onSubmit={async (e) => {
+									e.preventDefault();
+									try {
+										await apiFetch('/api/v1/auth/change-password', {
+											method: 'POST',
+											body: JSON.stringify({ currentPassword, newPassword }),
+										});
+										setCurrentPassword('');
+										setNewPassword('');
+										notify('ok', 'Local password updated');
+									} catch (err) {
+										notify('err', err instanceof Error ? err.message : 'Password change failed');
+									}
+								}}
+								className="space-y-4"
+							>
+								<div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+									<Input
+										id="settings-cur-pass"
+										variant="password"
+										label="Current Password"
+										required
+										value={currentPassword}
+										onChange={(e) => setCurrentPassword(e.target.value)}
+										placeholder="Current password"
+									/>
 									<Input
 										id="settings-new-pass"
+										variant="password"
+										label="New Password"
 										required
 										minLength={8}
-										type="password"
 										value={newPassword}
 										onChange={(e) => setNewPassword(e.target.value)}
 										placeholder="New password (min 8 chars)"
 									/>
 								</div>
-							</div>
-							<Button type="submit" size="sm" variant="secondary" className={`${SECONDARY_BTN_CLASS} rounded-full`}>
-								Update Password
-							</Button>
-						</form>
+								<Button type="submit" size="sm" variant="secondary" shape="pill">
+									Update Password
+								</Button>
+							</form>
+						</Card>
 					)}
 				</div>
+			)}
+				</LoadingState>
 			)}
 		</div>
 	);

@@ -225,7 +225,7 @@ export function classifyLogSeverity(rawLine: string, stream: 'stdout' | 'stderr'
 		return 'success';
 	}
 
-	if (/\b(deployment failed|fatal|unhandled|exception|syntaxerror|typeerror|referenceerror|enoent|eaddrinuse|err!)\b/i.test(plain) || /^✖/.test(plain)) {
+	if (/\b(critical|deployment failed|fatal|unhandled|exception|syntaxerror|typeerror|referenceerror|enoent|eaddrinuse|err!)\b/i.test(plain) || /^✖/.test(plain)) {
 		return 'error';
 	}
 

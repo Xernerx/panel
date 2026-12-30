@@ -45,7 +45,7 @@ export const ProjectVolumeMountSchema = z.object({
 });
 export type ProjectVolumeMount = z.infer<typeof ProjectVolumeMountSchema>;
 
-export const DeploymentStatusSchema = z.enum(['queued', 'cloning', 'building', 'deploying', 'running', 'stopped', 'failed']);
+export const DeploymentStatusSchema = z.enum(['queued', 'cloning', 'building', 'deploying', 'running', 'stopped', 'failed', 'rolled_back']);
 export type DeploymentStatus = z.infer<typeof DeploymentStatusSchema>;
 
 export const DeploymentTriggerSchema = z.enum(['manual', 'webhook', 'api', 'initial']);
@@ -63,7 +63,9 @@ export const DeploymentRecordSchema = z.object({
 	commitMessage: z.string().optional(),
 	commitAuthor: z.string().optional(),
 	detectedMode: z.enum(['compose', 'dockerfile', 'image']).optional(),
+	rolledBack: z.boolean().optional(),
 	error: z.string().optional(),
+	errorStack: z.string().optional(),
 	startedAt: z.string(),
 	finishedAt: z.string().optional(),
 	durationMs: z.number().nonnegative().optional(),

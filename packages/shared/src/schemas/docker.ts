@@ -91,9 +91,22 @@ export const DockerHostInfoSchema = z.object({
 });
 export type DockerHostInfo = z.infer<typeof DockerHostInfoSchema>;
 
+export const ContainerLifecycleKindSchema = z.enum(['start', 'restart', 'exit', 'crash', 'oom', 'stop']);
+export type ContainerLifecycleKind = z.infer<typeof ContainerLifecycleKindSchema>;
+
+export const ContainerLogEventSchema = z.object({
+	kind: ContainerLifecycleKindSchema,
+	exitCode: z.number().int().optional(),
+	oomKilled: z.boolean().optional(),
+	restarting: z.boolean().optional(),
+	execDurationSec: z.number().optional(),
+});
+export type ContainerLogEvent = z.infer<typeof ContainerLogEventSchema>;
+
 export const ContainerLogChunkSchema = z.object({
 	stream: z.enum(['stdout', 'stderr', 'system']),
 	line: z.string(),
 	timestamp: z.string(),
+	event: ContainerLogEventSchema.optional(),
 });
 export type ContainerLogChunk = z.infer<typeof ContainerLogChunkSchema>;

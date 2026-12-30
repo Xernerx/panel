@@ -2,15 +2,12 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-	ChevronDown,
-	ChevronRight,
 	Download,
 	FileArchive,
 	FileCode2,
 	FileJson,
 	FilePlus,
 	FileText,
-	Folder,
 	FolderDown,
 	FolderOpen,
 	FolderPlus,
@@ -21,9 +18,10 @@ import {
 	Upload,
 } from 'lucide-react';
 import type { FileContentResponse, FileEntry, FileListResponse, FileRoot } from '@xernerx/panel-shared';
-import { useOptionalToast } from '@xernerx/react-providers';
+import { useDirtyTracker, useRefresh, useUniversalRefresh } from '@xernerx/react-providers';
+import { Button, Card, Selector } from '@xernerx/react-ui';
+import { Breadcrumbs, EmptyState, ErrorState, FileTree, type FileTreeNode, LoadingState, PreventLossConfirmation, Tabs } from '@xernerx/react-components';
 import { CodeBlock, type CodeTab } from '@xernerx/react-components/code';
-import { Button, PreventLossConfirmation, Selector } from '@xernerx/react-ui';
 import { apiFetch, formatBytes, getStoredToken } from '../lib/api';
 import { useDialog } from './suite/DialogProvider';
 
@@ -113,6 +111,11 @@ function getFileIconMeta(filename: string): { Icon: React.ElementType; colorClas
 	}
 }
 
+function parentDirOf(filePath: string): string {
+	const idx = filePath.lastIndexOf('/');
+	return idx > 0 ? filePath.slice(0, idx) : '';
+}
+
 export function FileBrowser({
 	fixedRootId,
 	rootOptions,
@@ -125,7 +128,7 @@ export function FileBrowser({
 	notify: (type: 'ok' | 'err', text: string) => void;
 }) {
 	const dialog = useDialog();
-	const { remind } = useOptionalToast();
+	const { trackRefresh } = useRefresh();
 
 	const [roots, setRoots] = useState<FileRoot[]>([]);
 	const [selectedRoot, setSelectedRoot] = useState<string>(fixedRootId || rootOptions?.[0]?.id || '');
@@ -161,25 +164,28 @@ export function FileBrowser({
 		}
 	};
 
-	const fetchDir = useCallback(async (rootId: string, dirPath: string) => {
-		if (!rootId) return;
-		setLoadingDirs((prev) => ({ ...prev, [dirPath]: true }));
-		if (dirPath === '') setRootError(null);
-		try {
-			const res = await apiFetch<FileListResponse>(`/api/v1/files/list?rootId=${encodeURIComponent(rootId)}&path=${encodeURIComponent(dirPath)}`);
-			setDirCache((prev) => ({ ...prev, [dirPath]: res.entries }));
-		} catch (err) {
-			const msg = err instanceof Error ? err.message : 'Failed to list directory';
-			if (dirPath === '') {
-				setRootError(msg);
-				setDirCache({});
-			} else {
-				notify('err', msg);
+	const fetchDir = useCallback(
+		async (rootId: string, dirPath: string) => {
+			if (!rootId) return;
+			setLoadingDirs((prev) => ({ ...prev, [dirPath]: true }));
+			if (dirPath === '') setRootError(null);
+			try {
+				const res = await apiFetch<FileListResponse>(`/api/v1/files/list?rootId=${encodeURIComponent(rootId)}&path=${encodeURIComponent(dirPath)}`);
+				setDirCache((prev) => ({ ...prev, [dirPath]: res.entries }));
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : 'Failed to list directory';
+				if (dirPath === '') {
+					setRootError(msg);
+					setDirCache({});
+				} else {
+					notify('err', msg);
+				}
+			} finally {
+				setLoadingDirs((prev) => ({ ...prev, [dirPath]: false }));
 			}
-		} finally {
-			setLoadingDirs((prev) => ({ ...prev, [dirPath]: false }));
-		}
-	}, [notify]);
+		},
+		[notify]
+	);
 
 	const refreshExpandedTree = useCallback(async () => {
 		if (!selectedRoot) return;
@@ -189,6 +195,8 @@ export function FileBrowser({
 		}
 		await Promise.all(Array.from(targets).map((d) => fetchDir(selectedRoot, d)));
 	}, [selectedRoot, activeDirPath, expandedDirs, fetchDir]);
+
+	useUniversalRefresh(() => trackRefresh(() => refreshExpandedTree(), 'panel:files'), Boolean(selectedRoot));
 
 	useEffect(() => {
 		if (fixedRootId) {
@@ -245,14 +253,17 @@ export function FileBrowser({
 		[selectedRoot, openTabs, notify]
 	);
 
-	const handleToggleFolder = async (folderPath: string) => {
-		setActiveDirPath(folderPath);
-		const willOpen = !expandedDirs[folderPath];
-		setExpandedDirs((prev) => ({ ...prev, [folderPath]: willOpen }));
-		if (willOpen && !dirCache[folderPath]) {
-			await fetchDir(selectedRoot, folderPath);
-		}
-	};
+	const handleToggleFolder = useCallback(
+		async (folderPath: string, nextOpen?: boolean) => {
+			setActiveDirPath(folderPath);
+			const willOpen = nextOpen !== undefined ? nextOpen : !expandedDirs[folderPath];
+			setExpandedDirs((prev) => ({ ...prev, [folderPath]: willOpen }));
+			if (willOpen && !dirCache[folderPath]) {
+				await fetchDir(selectedRoot, folderPath);
+			}
+		},
+		[expandedDirs, dirCache, fetchDir, selectedRoot]
+	);
 
 	const handleJumpShortcut = async (shortcutPath: string) => {
 		setActiveDirPath(shortcutPath);
@@ -309,24 +320,22 @@ export function FileBrowser({
 	const dirtyTabs = useMemo(() => openTabs.filter((t) => !t.isBinary && t.draftContent !== t.savedContent), [openTabs]);
 	const hasDirtyTabs = dirtyTabs.length > 0;
 
-	const saveAllDirtyRef = useRef<() => void>(() => {});
-	saveAllDirtyRef.current = () => {
-		void saveTabPaths(dirtyTabs.map((t) => t.path));
-	};
+	const saveAllDirtyRef = useRef<() => Promise<void>>(async () => {});
+	saveAllDirtyRef.current = () => saveTabPaths(dirtyTabs.map((t) => t.path));
 
 	const resetAllDirty = useCallback(() => {
 		setOpenTabs((prev) => prev.map((t) => (t.draftContent !== t.savedContent ? { ...t, draftContent: t.savedContent } : t)));
 	}, []);
 
-	// Wire open unsaved files into global Xernerx Suite dirtyState bar
-	useEffect(() => {
-		if (hasDirtyTabs) {
-			remind(true, () => saveAllDirtyRef.current(), resetAllDirty, saving);
-		} else {
-			remind(false);
-		}
-		return () => remind(false);
-	}, [hasDirtyTabs, saving, remind, resetAllDirty]);
+	// Wire open unsaved files into global Xernerx Suite DirtyStateProvider
+	useDirtyTracker({
+		id: `file-browser-${selectedRoot || 'root'}`,
+		isDirty: hasDirtyTabs,
+		saving,
+		label: dirtyTabs.length === 1 ? dirtyTabs[0]!.name : `${dirtyTabs.length} unsaved files`,
+		onSave: () => saveAllDirtyRef.current(),
+		onReset: resetAllDirty,
+	});
 
 	const handleCloseTab = async (tabPath: string) => {
 		const target = openTabs.find((t) => t.path === tabPath);
@@ -545,136 +554,48 @@ export function FileBrowser({
 		}
 	};
 
-	const renderTree = (dirPath: string, depth = 0): React.ReactNode => {
-		const list = dirCache[dirPath] || [];
-		const isLoadingThis = Boolean(loadingDirs[dirPath]);
-
-		if (isLoadingThis && list.length === 0) {
-			return (
-				<div className="flex items-center gap-2 py-1.5 text-[11px] text-(--text-muted)" style={{ paddingLeft: `${12 + depth * 14}px` }}>
-					<Loader2 className="h-3 w-3 animate-spin text-(--accent)" /> Loading...
-				</div>
-			);
-		}
-
-		if (list.length === 0 && depth > 0) {
-			return (
-				<div className="py-1 text-[11px] italic text-(--text-muted)/60" style={{ paddingLeft: `${16 + depth * 14}px` }}>
-					empty
-				</div>
-			);
-		}
-
-		return list.map((entry) => {
-			if (entry.kind === 'directory') {
-				const isOpen = Boolean(expandedDirs[entry.path]);
-				const isSelectedDir = activeDirPath === entry.path;
-				return (
-					<div key={entry.path}>
-						<div
-							className={`group flex items-center justify-between gap-1 rounded-lg pr-1.5 py-1 text-xs transition ${
-								isSelectedDir ? 'bg-(--accent)/10 text-(--text)' : 'text-(--text) hover:bg-(--foreground)/55'
-							}`}
-							style={{ paddingLeft: `${8 + depth * 14}px` }}
-						>
-							<button
-								type="button"
-								onClick={() => void handleToggleFolder(entry.path)}
-								className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
-							>
-								{isOpen ? (
-									<ChevronDown className="h-3.5 w-3.5 shrink-0 text-(--text-muted)" />
-								) : (
-									<ChevronRight className="h-3.5 w-3.5 shrink-0 text-(--text-muted)" />
-								)}
-								{isOpen ? (
-									<FolderOpen className="h-3.5 w-3.5 shrink-0 text-(--accent)" />
-								) : (
-									<Folder className="h-3.5 w-3.5 shrink-0 text-(--accent)" />
-								)}
-								<span className="truncate font-mono font-medium">{entry.name}</span>
-							</button>
-							<div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition shrink-0">
-								<button
-									type="button"
-									onClick={() => void handleCreateFile(entry.path)}
-									className="cursor-pointer rounded p-1 text-(--text-muted) hover:bg-(--background)/60 hover:text-(--accent)"
-									title={`New file in ${entry.name}`}
-								>
-									<FilePlus className="h-3 w-3" />
-								</button>
-								<button
-									type="button"
-									onClick={() => void handleDownloadArchive(entry.path, entry.name)}
-									className="cursor-pointer rounded p-1 text-(--text-muted) hover:bg-(--background)/60 hover:text-(--accent)"
-									title="Export folder (.tar.gz)"
-								>
-									<FolderDown className="h-3 w-3" />
-								</button>
-								<button
-									type="button"
-									onClick={() => void handleDelete(entry, dirPath)}
-									className="cursor-pointer rounded p-1 text-(--text-muted) hover:bg-(--background)/60 hover:text-[var(--accent-red)]"
-									title="Delete folder"
-								>
-									<Trash2 className="h-3 w-3" />
-								</button>
-							</div>
-						</div>
-						{isOpen && (
-							<div className="relative">
-								<div
-									aria-hidden="true"
-									className="pointer-events-none absolute top-0 bottom-0 border-l border-(--border)/12"
-									style={{ left: `${14 + depth * 14}px` }}
-								/>
-								{renderTree(entry.path, depth + 1)}
-							</div>
-						)}
-					</div>
-				);
+	// Map cached directory entries into official @xernerx/react-components <FileTree> nodes
+	const entryByPath = useMemo(() => {
+		const map = new Map<string, { entry: FileEntry; parentDir: string }>();
+		for (const [dir, list] of Object.entries(dirCache)) {
+			for (const entry of list) {
+				map.set(entry.path, { entry, parentDir: dir });
 			}
+		}
+		return map;
+	}, [dirCache]);
 
-			const openRef = openTabs.find((t) => t.path === entry.path);
-			const isActiveFile = activeTab?.path === entry.path;
-			const isDirtyFile = Boolean(openRef && !openRef.isBinary && openRef.draftContent !== openRef.savedContent);
-			const { Icon, colorClass } = getFileIconMeta(entry.name);
+	const dirtyPathSet = useMemo(() => new Set(dirtyTabs.map((t) => t.path)), [dirtyTabs]);
 
-			return (
-				<div
-					key={entry.path}
-					className={`group flex items-center justify-between gap-1 rounded-lg pr-1.5 py-1 text-xs transition ${
-						isActiveFile ? 'bg-(--accent)/15 text-(--text)' : 'text-(--text) hover:bg-(--foreground)/55'
-					}`}
-					style={{ paddingLeft: `${22 + depth * 14}px` }}
-				>
-					<button
-						type="button"
-						onClick={() => {
-							setActiveDirPath(dirPath);
-							void openFileInTab(entry.path);
-						}}
-						className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
-					>
-						<Icon className={`h-3.5 w-3.5 shrink-0 ${colorClass}`} />
-						<span className={`truncate font-mono ${isActiveFile ? 'font-bold' : 'font-normal'}`}>{entry.name}</span>
-						{isDirtyFile && <span title="Unsaved changes" className="h-1.5 w-1.5 rounded-full bg-(--accent) shrink-0" />}
-					</button>
-					<div className="flex items-center gap-1 shrink-0">
-						<span className="text-[10.5px] font-mono text-(--text-muted)/70 group-hover:hidden">{formatBytes(entry.sizeBytes)}</span>
-						<button
-							type="button"
-							onClick={() => void handleDelete(entry, dirPath)}
-							className="cursor-pointer hidden group-hover:inline-flex rounded p-1 text-(--text-muted) hover:bg-(--background)/60 hover:text-[var(--accent-red)]"
-							title="Delete file"
-						>
-							<Trash2 className="h-3 w-3" />
-						</button>
-					</div>
-				</div>
-			);
-		});
-	};
+	const treeNodes: FileTreeNode[] = useMemo(() => {
+		const build = (dirPath: string): FileTreeNode[] => {
+			const list = dirCache[dirPath] || [];
+			return list.map((entry): FileTreeNode => {
+				if (entry.kind === 'directory') {
+					const hasLoadedChildren = Object.prototype.hasOwnProperty.call(dirCache, entry.path);
+					return {
+						id: entry.path,
+						name: entry.name,
+						type: 'folder',
+						path: entry.path,
+						loading: Boolean(loadingDirs[entry.path]),
+						children: hasLoadedChildren ? build(entry.path) : [],
+					};
+				}
+				return {
+					id: entry.path,
+					name: entry.name,
+					type: 'file',
+					path: entry.path,
+					status: dirtyPathSet.has(entry.path) ? 'modified' : undefined,
+					badge: <span className="font-mono text-[10px] text-(--text-muted)/70">{formatBytes(entry.sizeBytes)}</span>,
+				};
+			});
+		};
+		return build('');
+	}, [dirCache, loadingDirs, dirtyPathSet]);
+
+	const expandedIds = useMemo(() => Object.keys(expandedDirs).filter((k) => expandedDirs[k]), [expandedDirs]);
 
 	const explorerIconBtn =
 		'inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-(--text-muted) transition hover:bg-(--foreground)/70 hover:text-(--text)';
@@ -706,7 +627,7 @@ export function FileBrowser({
 		<>
 			<PreventLossConfirmation active={hasDirtyTabs} />
 
-			<div className="rounded-3xl border border-(--border)/12 bg-(--foreground)/65 shadow-sm backdrop-blur-md overflow-hidden flex flex-col">
+			<Card padded={false} className="overflow-hidden flex flex-col">
 				{/* VS Code Workbench Split Pane */}
 				<div className="grid grid-cols-1 lg:grid-cols-12 min-h-[560px]">
 					{/* Left: VS Code Explorer Sidebar */}
@@ -729,22 +650,16 @@ export function FileBrowser({
 						)}
 
 						{/* Root switcher (Workspace | Container) */}
-						<div className="flex items-center justify-between gap-2 border-b border-(--border)/10 px-3 py-2.5 bg-(--foreground)/35">
+						<div className="flex items-center justify-between gap-2 border-b border-(--border)/10 px-3 py-2 bg-(--foreground)/35">
 							{rootOptions && rootOptions.length > 1 ? (
-								<div className="inline-flex items-center rounded-full border border-(--border)/15 bg-(--background)/55 p-0.5">
-									{rootOptions.map((opt) => (
-										<button
-											key={opt.id}
-											type="button"
-											onClick={() => setSelectedRoot(opt.id)}
-											className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
-												selectedRoot === opt.id ? 'bg-(--accent) text-white shadow-sm' : 'text-(--text-muted) hover:text-(--text)'
-											}`}
-										>
-											{opt.label}
-										</button>
-									))}
-								</div>
+								<Tabs
+									variant="primary"
+									size="sm"
+									shape="pill"
+									activeTab={selectedRoot}
+									onChange={setSelectedRoot}
+									tabs={rootOptions.map((o) => ({ id: o.id, label: o.label }))}
+								/>
 							) : !fixedRootId && !rootOptions?.length ? (
 								<div className="w-full">
 									<Selector
@@ -761,14 +676,15 @@ export function FileBrowser({
 								</span>
 							)}
 
-							<button
-								type="button"
-								onClick={() => void refreshExpandedTree()}
+							<Button
+								size="icon-xs"
+								variant="secondary"
+								ghost
+								onClick={() => void trackRefresh(() => refreshExpandedTree(), 'panel:files')}
 								title="Refresh explorer"
-								className={explorerIconBtn}
 							>
 								<RefreshCw className={`h-3.5 w-3.5 ${loadingDirs[''] ? 'animate-spin text-(--accent)' : ''}`} />
-							</button>
+							</Button>
 						</div>
 
 						{/* Explorer Section Header + Action Icons */}
@@ -835,50 +751,128 @@ export function FileBrowser({
 							</div>
 						)}
 
-						{/* Tree List */}
-						<div className="flex-1 overflow-auto p-1.5 space-y-0.5 max-h-[500px]">
-							{rootError ? (
-								<div className="m-2 rounded-2xl border border-[var(--accent-orange)]/30 bg-[var(--accent-orange)]/10 px-3 py-4 text-center text-xs text-[var(--accent-orange)]">
-									{rootError}
-								</div>
-							) : loadingDirs[''] && rootEntries.length === 0 ? (
-								<div className="py-12 flex items-center justify-center gap-2 text-xs text-(--text-muted)">
-									<Loader2 className="h-4 w-4 animate-spin text-(--accent)" /> Loading workspace...
-								</div>
-							) : rootEntries.length === 0 ? (
-								<div className="py-12 px-4 text-center space-y-2">
-									<FolderOpen className="h-7 w-7 mx-auto text-(--text-muted)/45" />
-									<div className="text-xs font-semibold text-(--text)">Empty workspace</div>
-									<p className="text-[11px] text-(--text-muted)">Create a file or drag &amp; drop files / .zip here.</p>
-								</div>
-							) : (
-								renderTree('', 0)
-							)}
+						{/* Official Xernerx FileTree (Loading -> Error -> Empty -> Tree) */}
+						<div className="flex-1 overflow-auto p-1.5 max-h-[500px]">
+							<LoadingState
+								loading={Boolean(loadingDirs['']) && rootEntries.length === 0}
+								error={
+									rootError ? (
+										<ErrorState
+											layout="compact"
+											ghost
+											size="sm"
+											title="Unable to open workspace"
+											description={rootError}
+											blame="server"
+											onRetry={() => void fetchDir(selectedRoot, '')}
+										/>
+									) : null
+								}
+								isEmpty={rootEntries.length === 0}
+								empty={
+									<EmptyState
+										ghost
+										size="sm"
+										icon={<FolderOpen className="h-6 w-6" />}
+										title="Empty workspace"
+										description="Create a file or drag & drop files / .zip here."
+									/>
+								}
+							>
+								<FileTree
+									nodes={
+										Boolean(loadingDirs['']) && treeNodes.length === 0
+											? [
+													{ id: '__f1', name: 'src', path: 'src', type: 'folder', children: [] },
+													{ id: '__f2', name: 'package.json', path: 'package.json', type: 'file' },
+													{ id: '__f3', name: 'index.mjs', path: 'index.mjs', type: 'file' },
+													{ id: '__f4', name: 'README.md', path: 'README.md', type: 'file' },
+												]
+											: treeNodes
+									}
+									selectedId={activeTab?.path || activeDirPath || undefined}
+									expandedIds={expandedIds}
+									onToggleExpand={(id, expanded) => void handleToggleFolder(id, expanded)}
+									onSelect={(node) => {
+										const nodePath = node.path || node.id;
+										if (node.type === 'folder') {
+											setActiveDirPath(nodePath);
+										} else {
+											setActiveDirPath(parentDirOf(nodePath));
+											void openFileInTab(nodePath);
+										}
+									}}
+									renderActions={(node) => {
+										const nodePath = node.path || node.id;
+										const ref = entryByPath.get(nodePath);
+										if (!ref) return null;
+										return (
+											<div className="flex items-center gap-0.5" onClick={(e) => e.stopPropagation()}>
+												{node.type === 'folder' && (
+													<>
+														<button
+															type="button"
+															onClick={() => void handleCreateFile(nodePath)}
+															className="cursor-pointer rounded p-1 text-(--text-muted) hover:bg-(--background)/60 hover:text-(--accent)"
+															title={`New file in ${node.name}`}
+														>
+															<FilePlus className="h-3 w-3" />
+														</button>
+														<button
+															type="button"
+															onClick={() => void handleDownloadArchive(nodePath, node.name)}
+															className="cursor-pointer rounded p-1 text-(--text-muted) hover:bg-(--background)/60 hover:text-(--accent)"
+															title="Export folder (.tar.gz)"
+														>
+															<FolderDown className="h-3 w-3" />
+														</button>
+													</>
+												)}
+												<button
+													type="button"
+													onClick={() => void handleDelete(ref.entry, ref.parentDir)}
+													className="cursor-pointer rounded p-1 text-(--text-muted) hover:bg-(--background)/60 hover:text-[var(--accent-red)]"
+													title={`Delete ${node.type}`}
+												>
+													<Trash2 className="h-3 w-3" />
+												</button>
+											</div>
+										);
+									}}
+									size="sm"
+									searchable
+									searchPlaceholder="Filter files..."
+									showIcons
+									showGuides
+									showStatusBadges
+									bordered={false}
+									ariaLabel="Workspace file explorer"
+								/>
+							</LoadingState>
 						</div>
 					</div>
 
 					{/* Right: Full Edge-to-Edge VS Code CodeBlock Editor */}
 					<div className="lg:col-span-9 xl:col-span-9 flex flex-col min-h-[520px] bg-(--background)/20">
 						{!activeTab ? (
-							<div className="flex-1 flex flex-col items-center justify-center p-10 text-center space-y-4">
-								<div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-(--border)/12 bg-(--foreground)/55 text-(--accent) shadow-sm">
-									<FileCode2 className="h-5 w-5" />
-								</div>
-								<div className="space-y-1">
-									<div className="text-sm font-bold text-(--text)">Select a file to open</div>
-									<p className="text-xs text-(--text-muted) max-w-sm">
-										Click any file in the Explorer to open it as a tab with live syntax highlighting, or create / upload new files.
-									</p>
-								</div>
-								<div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-									<Button size="sm" variant="secondary" className="rounded-full" onClick={() => void handleCreateFile()}>
-										<FilePlus className="h-3.5 w-3.5" /> New File
-									</Button>
-									<label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-(--border)/12 bg-(--foreground)/45 px-3 text-xs font-semibold text-(--text) shadow-sm backdrop-blur-md transition hover:border-(--accent)/45 hover:bg-(--foreground)/75">
-										<Upload className="h-3.5 w-3.5 text-(--accent)" /> Upload Files
-										<input type="file" multiple disabled={uploading} onChange={handleUpload} className="hidden" />
-									</label>
-								</div>
+							<div className="flex-1 flex items-center justify-center p-6">
+								<EmptyState
+									ghost
+									icon={<FileCode2 className="h-6 w-6" />}
+									title="Select a file to open"
+									description="Click any file in the Explorer to open it as a tab with live syntax highlighting, or create / upload new files."
+									action={
+										<div className="flex flex-wrap items-center justify-center gap-2">
+											<Button size="sm" variant="secondary" shape="pill" onClick={() => void handleCreateFile()}>
+												<FilePlus className="h-3.5 w-3.5" /> New File
+											</Button>
+											<label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-(--border)/12 bg-(--foreground)/45 px-3 text-xs font-semibold text-(--text) shadow-sm backdrop-blur-md transition hover:border-(--accent)/45 hover:bg-(--foreground)/75">
+												<Upload className="h-3.5 w-3.5 text-(--accent)" /> Upload Files
+												<input type="file" multiple disabled={uploading} onChange={handleUpload} className="hidden" />
+											</label>
+										</div>
+									}
+								/>
 							</div>
 						) : activeTab.isBinary ? (
 							<div className="flex-1 flex flex-col">
@@ -889,13 +883,9 @@ export function FileBrowser({
 									onTabChange={(tab) => tab.id && setActiveTabPath(tab.id)}
 									onTabClose={(tab) => tab.id && void handleCloseTab(tab.id)}
 									headerActions={
-										<button
-											type="button"
-											onClick={() => void handleDownload(activeTab)}
-											className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium text-(--text-muted) transition-colors hover:bg-(--foreground)/60 hover:text-(--text)"
-										>
+										<Button size="xs" variant="secondary" ghost shape="pill" onClick={() => void handleDownload(activeTab)}>
 											<Download size={13} /> Download
-										</button>
+										</Button>
 									}
 									subHeader={
 										<div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
@@ -903,7 +893,7 @@ export function FileBrowser({
 											<div className="text-xs text-(--text-muted)">
 												Binary or large file ({formatBytes(activeTab.sizeBytes)}) — download it to inspect locally.
 											</div>
-											<Button size="sm" variant="secondary" className="rounded-full" onClick={() => void handleDownload(activeTab)}>
+											<Button size="sm" variant="secondary" shape="pill" onClick={() => void handleDownload(activeTab)}>
 												<Download className="h-3.5 w-3.5" /> Download {activeTab.name}
 											</Button>
 										</div>
@@ -935,27 +925,24 @@ export function FileBrowser({
 								}}
 								onCursorChange={setCursorPos}
 								headerActions={
-									<button
-										type="button"
-										onClick={() => void handleDownload(activeTab)}
-										title="Download file"
-										className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium text-(--text-muted) transition-colors hover:bg-(--foreground)/60 hover:text-(--text)"
-									>
+									<Button size="xs" variant="secondary" ghost shape="pill" title="Download file" onClick={() => void handleDownload(activeTab)}>
 										<Download size={13} />
 										<span className="hidden sm:inline">Download</span>
-									</button>
+									</Button>
 								}
 								subHeader={
 									<div className="flex items-center justify-between gap-2 border-b border-(--border)/10 bg-(--background)/40 px-4 py-1.5 font-mono text-[11px] text-(--text-muted) shrink-0">
-										<div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
-											<span className="text-(--accent)">/</span>
-											{activePathSegments.map((seg, i) => (
-												<React.Fragment key={`${seg}-${i}`}>
-													{i > 0 && <ChevronRight className="h-3 w-3 shrink-0 opacity-50" />}
-													<span className={i === activePathSegments.length - 1 ? 'text-(--text) font-semibold' : ''}>{seg}</span>
-												</React.Fragment>
-											))}
-										</div>
+										<Breadcrumbs
+											size="sm"
+											ghost
+											items={[
+												{ id: 'root', label: '/' },
+												...activePathSegments.map((seg, i) => ({
+													id: `${seg}-${i}`,
+													label: seg,
+												})),
+											]}
+										/>
 										<span className="shrink-0 opacity-75">{formatBytes(activeTab.sizeBytes)}</span>
 									</div>
 								}
@@ -988,7 +975,7 @@ export function FileBrowser({
 						<span className="hidden sm:inline opacity-70">Drag &amp; drop to upload</span>
 					</div>
 				</div>
-			</div>
+			</Card>
 		</>
 	);
 }

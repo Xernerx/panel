@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import {
 	projectNetworkName,
 	slugifyProjectName,
+	type ContainerLogChunk,
 	type CreatePanelProjectInput,
 	type CreateProjectServiceInput,
 	type DeploymentRecord,
@@ -25,6 +26,64 @@ import type { EncryptedBlob, PanelVault } from '../store/vault.js';
 import { detectServiceRuntime, synthesizeRuntimeDockerfile } from './runtime-detector.js';
 
 const execFileAsync = promisify(execFile);
+
+const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]/g;
+
+class OptimisticRollbackError extends Error {
+	public readonly errorStack?: string;
+	public readonly keptPreviousProcess: boolean;
+
+	constructor(message: string, options: { errorStack?: string; keptPreviousProcess: boolean }) {
+		super(message);
+		this.name = 'OptimisticRollbackError';
+		this.errorStack = options.errorStack;
+		this.keptPreviousProcess = options.keptPreviousProcess;
+	}
+}
+
+function extractCrashDetails(
+	logs: ContainerLogChunk[],
+	exitCode: number,
+	oomKilled: boolean,
+	dockerError?: string
+): { summary: string; stack?: string } {
+	const strip = (s: string) => s.replace(ANSI_ESCAPE_RE, '').replace(/\r/g, '');
+	const stderrLines = logs.filter((l) => !l.event && l.stream === 'stderr').map((l) => strip(l.line));
+	const allLines = logs.filter((l) => !l.event).map((l) => strip(l.line));
+	const sourceLines = stderrLines.length > 0 ? stderrLines : allLines;
+	const trimmed = sourceLines.slice(-60);
+	const nonEmpty = trimmed.map((l) => l.trim()).filter(Boolean);
+	const stack = trimmed.length > 0 ? trimmed.join('\n').trim() : undefined;
+
+	if (oomKilled) {
+		return {
+			summary: `New process killed by OOM (exit code ${exitCode || 137})`,
+			stack,
+		};
+	}
+
+	const explicitErr = nonEmpty.find((l) =>
+		/\b(SyntaxError|ReferenceError|TypeError|RangeError|URIError|EvalError|AggregateError|Error|Exception|Traceback|FATAL|panic|Cannot find module|ERR_[\w]+)\b/i.test(l)
+	);
+	if (explicitErr) {
+		const clipped = explicitErr.length > 180 ? `${explicitErr.slice(0, 177)}...` : explicitErr;
+		return { summary: clipped, stack };
+	}
+
+	if (dockerError?.trim()) {
+		return { summary: dockerError.trim(), stack };
+	}
+
+	if (nonEmpty[0]) {
+		const clipped = nonEmpty[0].length > 180 ? `${nonEmpty[0].slice(0, 177)}...` : nonEmpty[0];
+		return { summary: `${clipped} (exit code ${exitCode})`, stack };
+	}
+
+	return {
+		summary: `New process crashed during startup (exit code ${exitCode})`,
+		stack,
+	};
+}
 
 interface StoredProject {
 	id: string;
@@ -603,10 +662,13 @@ export class GitDeployEngine {
 	public async getServiceContainers(serviceId: string) {
 		const service = this.readServicesRaw().find((s) => s.id === serviceId);
 		if (!service) return [];
+		const canaryPrefix = `${service.containerName}-next-`;
 		try {
 			const containers = await this.docker.listContainers(true);
 			return containers.filter(
-				(c) => c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id || c.labels['com.docker.compose.project'] === service.containerName
+				(c) =>
+					!c.name.startsWith(canaryPrefix) &&
+					(c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id || c.labels['com.docker.compose.project'] === service.containerName)
 			);
 		} catch {
 			return [];
@@ -666,7 +728,7 @@ export class GitDeployEngine {
 			onEvent(existing);
 		}
 		const rec = this.getDeployment(deploymentId);
-		if (rec && (rec.status === 'running' || rec.status === 'failed' || rec.status === 'stopped') && !this.activeDeployments.has(deploymentId)) {
+		if (rec && (rec.status === 'running' || rec.status === 'failed' || rec.status === 'rolled_back' || rec.status === 'stopped') && !this.activeDeployments.has(deploymentId)) {
 			onDone?.(rec);
 			return () => {};
 		}
@@ -981,6 +1043,225 @@ export class GitDeployEngine {
 		throw new Error('Auto-detect failed: no Dockerfile, compose.yml, or recognized entrypoint (package.json, main.js, main.py, index.html) found.');
 	}
 
+	private async verifyContainerStartup(
+		containerId: string,
+		options?: { windowMs?: number; pollMs?: number }
+	): Promise<
+		| { ok: true; exitedCleanly: boolean }
+		| { ok: false; exitCode: number; oomKilled: boolean; logs: ContainerLogChunk[]; summary: string; stack?: string }
+	> {
+		const windowMs = options?.windowMs ?? (this.dryRunDocker ? 0 : 3200);
+		const pollMs = options?.pollMs ?? 400;
+		const deadline = Date.now() + windowMs;
+
+		while (true) {
+			const info = await this.docker.inspectContainer(containerId);
+			const state =
+				(info.State as
+					| { Running?: boolean; Restarting?: boolean; ExitCode?: number; OOMKilled?: boolean; Status?: string; Error?: string }
+					| undefined) || {};
+			const exitCode = typeof state.ExitCode === 'number' ? state.ExitCode : 0;
+			const oomKilled = Boolean(state.OOMKilled);
+			const crashed = oomKilled || Boolean(state.Restarting) || (!state.Running && (exitCode !== 0 || state.Status === 'dead'));
+
+			if (crashed) {
+				const logs = await this.docker.getContainerLogs(containerId, { tail: 60 }).catch(() => []);
+				const details = extractCrashDetails(logs, exitCode, oomKilled, state.Error);
+				return { ok: false, exitCode, oomKilled, logs, ...details };
+			}
+
+			if (!state.Running && exitCode === 0) {
+				return { ok: true, exitedCleanly: true };
+			}
+
+			if (Date.now() >= deadline) {
+				return { ok: true, exitedCleanly: false };
+			}
+
+			const waitMs = Math.min(pollMs, Math.max(50, deadline - Date.now()));
+			await new Promise((resolve) => setTimeout(resolve, waitMs));
+		}
+	}
+
+	/**
+	 * Optimistic deploy:
+	 * 1. If a previous container is running, start the new candidate alongside it (with restartPolicy 'no')
+	 *    and verify startup health BEFORE stopping the old process.
+	 * 2. If the new process crashes on startup -> capture crash logs + stack, remove candidate, KEEP old process running,
+	 *    and throw OptimisticRollbackError (marked `rolled_back` in Deployments).
+	 * 3. If the new process stays healthy -> stop & remove old container(s) and cut over seamlessly.
+	 * 4. If no previous container is running -> start with restartPolicy 'no', verify startup, then enable configured restart policy.
+	 */
+	private async deployContainerOptimistically(params: {
+		project: StoredProject;
+		service: StoredService;
+		record: DeploymentRecord;
+		image: string;
+		command?: string[];
+		runtimeEnv: Record<string, string>;
+		commonLabels: Record<string, string>;
+	}): Promise<string> {
+		const { project, service, record, image, command, runtimeEnv, commonLabels } = params;
+		const canaryPrefix = `${service.containerName}-next-`;
+		const allContainers = await this.docker.listContainers(true);
+		const serviceContainers = allContainers.filter(
+			(c) => c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id
+		);
+
+		// Clean up any stale temporary candidate containers from an interrupted deploy
+		const previousContainers = [];
+		for (const c of serviceContainers) {
+			if (c.name.startsWith(canaryPrefix)) {
+				await this.docker.removeContainer(c.id, true).catch(() => {});
+			} else {
+				previousContainers.push(c);
+			}
+		}
+
+		const previousRunning = previousContainers.filter((c) => c.state === 'running');
+		const hasRunningPrevious = previousRunning.length > 0;
+
+		if (hasRunningPrevious) {
+			const oldPrimary = previousRunning[0]!;
+			const candidateName = `${canaryPrefix}${record.id.slice(0, 6)}`;
+			const hasHostPorts = service.ports.length > 0;
+
+			this.appendLog(
+				record.id,
+				'system',
+				`Optimistic deploy: starting candidate ${candidateName} alongside running ${oldPrimary.name} (${oldPrimary.shortId})...`
+			);
+
+			let candidate: { id: string };
+			try {
+				candidate = await this.docker.createAndStartContainer({
+					name: candidateName,
+					image,
+					command,
+					env: runtimeEnv,
+					ports: [],
+					volumes: service.volumes,
+					restartPolicy: 'no',
+					networkName: project.networkName,
+					labels: commonLabels,
+				});
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				this.appendLog(record.id, 'stderr', `Candidate container failed to start: ${msg}`);
+				this.appendLog(record.id, 'system', `Rolled back — previous container ${oldPrimary.name} (${oldPrimary.shortId}) kept running.`);
+				throw new OptimisticRollbackError(msg, { keptPreviousProcess: true });
+			}
+
+			this.appendLog(record.id, 'system', `Verifying new process startup (${this.dryRunDocker ? 'instant check' : '3.2s health window'})...`);
+			const check = await this.verifyContainerStartup(candidate.id);
+
+			if (!check.ok) {
+				this.appendLog(record.id, 'stderr', `CRITICAL: New process crashed during startup — ${check.summary}`);
+				const snippet = check.logs.filter((l) => !l.event).slice(-40);
+				for (const item of snippet) {
+					this.appendLog(record.id, 'stderr', item.line);
+				}
+				await this.docker.removeContainer(candidate.id, true).catch(() => {});
+				this.appendLog(
+					record.id,
+					'system',
+					`Removed failed candidate ${candidateName}. Previous container ${oldPrimary.name} (${oldPrimary.shortId}) remains running.`
+				);
+				throw new OptimisticRollbackError(check.summary, {
+					errorStack: check.stack,
+					keptPreviousProcess: true,
+				});
+			}
+
+			this.appendLog(record.id, 'system', `New process verified OK — stopping previous container(s) and cutting over...`);
+
+			if (!hasHostPorts) {
+				for (const prev of previousContainers) {
+					this.appendLog(record.id, 'system', `Stopping previous container ${prev.name} (${prev.shortId})...`);
+					await this.docker.removeContainer(prev.id, true).catch(() => {});
+				}
+				await this.docker.renameContainer(candidate.id, service.containerName);
+				await this.docker.updateContainerRestartPolicy(candidate.id, service.restartPolicy);
+				if (!check.exitedCleanly) {
+					await this.docker.disconnectContainerFromNetwork(project.networkName, candidate.id).catch(() => {});
+					await this.docker.connectContainerToNetwork(project.networkName, candidate.id, [service.networkAlias]).catch(() => {});
+				}
+				this.appendLog(
+					record.id,
+					'system',
+					`Cutover complete: ${service.containerName} is live (${candidate.id.slice(0, 12)}) on network ${project.networkName}.`
+				);
+				return candidate.id;
+			}
+
+			// Host ports are mapped: swap candidate out and start production container with real host port bindings
+			await this.docker.removeContainer(candidate.id, true).catch(() => {});
+			for (const prev of previousContainers) {
+				this.appendLog(record.id, 'system', `Stopping previous container ${prev.name} (${prev.shortId})...`);
+				await this.docker.removeContainer(prev.id, true).catch(() => {});
+			}
+			const promoted = await this.docker.createAndStartContainer({
+				name: service.containerName,
+				image,
+				command,
+				env: runtimeEnv,
+				ports: service.ports,
+				volumes: service.volumes,
+				restartPolicy: service.restartPolicy,
+				networkName: project.networkName,
+				networkAliases: [service.networkAlias],
+				labels: commonLabels,
+			});
+			this.appendLog(
+				record.id,
+				'system',
+				`Cutover complete: ${service.containerName} is live with mapped ports (${promoted.id.slice(0, 12)}) on network ${project.networkName}.`
+			);
+			return promoted.id;
+		}
+
+		// No previously running container — remove any old stopped/failed containers and verify the new process
+		for (const prev of previousContainers) {
+			this.appendLog(record.id, 'system', `Removing previous stopped container ${prev.name} (${prev.shortId})...`);
+			await this.docker.removeContainer(prev.id, true).catch(() => {});
+		}
+
+		const created = await this.docker.createAndStartContainer({
+			name: service.containerName,
+			image,
+			command,
+			env: runtimeEnv,
+			ports: service.ports,
+			volumes: service.volumes,
+			restartPolicy: 'no',
+			networkName: project.networkName,
+			networkAliases: [service.networkAlias],
+			labels: commonLabels,
+		});
+		this.appendLog(
+			record.id,
+			'system',
+			`Container ${service.containerName} started (${created.id.slice(0, 12)}) — verifying startup (${this.dryRunDocker ? 'instant' : '3.2s'})...`
+		);
+
+		const check = await this.verifyContainerStartup(created.id);
+		if (!check.ok) {
+			this.appendLog(record.id, 'stderr', `CRITICAL: Process crashed during startup — ${check.summary}`);
+			const snippet = check.logs.filter((l) => !l.event).slice(-40);
+			for (const item of snippet) {
+				this.appendLog(record.id, 'stderr', item.line);
+			}
+			throw new OptimisticRollbackError(check.summary, {
+				errorStack: check.stack,
+				keptPreviousProcess: false,
+			});
+		}
+
+		await this.docker.updateContainerRestartPolicy(created.id, service.restartPolicy).catch(() => {});
+		this.appendLog(record.id, 'system', `Container ${service.containerName} verified running (${created.id.slice(0, 12)}) on network ${project.networkName}.`);
+		return created.id;
+	}
+
 	private async executeDeployment(project: StoredProject, service: StoredService, record: DeploymentRecord): Promise<void> {
 		const startedMs = Date.now();
 		let fullCommitSha: string | undefined;
@@ -1000,6 +1281,7 @@ export class GitDeployEngine {
 				'xernerx.panel.project.slug': project.slug,
 				'xernerx.panel.service': service.id,
 				'xernerx.panel.service.slug': service.slug,
+				'xernerx.panel.deployment': record.id,
 			};
 			const deployedContainerIds: string[] = [];
 
@@ -1024,29 +1306,16 @@ export class GitDeployEngine {
 				this.updateDeploymentRecord(record);
 				this.updateServiceDeploymentState(service.id, { lastDeploymentStatus: 'deploying' });
 
-				// Replace any previous container for this service
-				const existingContainers = await this.docker.listContainers(true);
-				for (const c of existingContainers) {
-					if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
-						this.appendLog(record.id, 'system', `Replacing previous container ${c.name} (${c.shortId})...`);
-						await this.docker.removeContainer(c.id, true);
-					}
-				}
-
-				const created = await this.docker.createAndStartContainer({
-					name: service.containerName,
+				const deployedId = await this.deployContainerOptimistically({
+					project,
+					service,
+					record,
 					image: service.image,
 					command: service.command,
-					env: runtimeEnv,
-					ports: service.ports,
-					volumes: service.volumes,
-					restartPolicy: service.restartPolicy,
-					networkName: project.networkName,
-					networkAliases: [service.networkAlias],
-					labels: commonLabels,
+					runtimeEnv,
+					commonLabels,
 				});
-				deployedContainerIds.push(created.id);
-				this.appendLog(record.id, 'system', `Container ${service.containerName} started (${created.id.slice(0, 12)}) on network ${project.networkName}.`);
+				deployedContainerIds.push(deployedId);
 			} else if (service.kind === 'dockerfile' || service.kind === 'compose') {
 				const inlineDir = this.getServiceInlineDir(project.id, service.id);
 				fs.mkdirSync(inlineDir, { recursive: true });
@@ -1071,26 +1340,7 @@ export class GitDeployEngine {
 
 					const imageTag = `xernerx-panel/${project.slug}-${service.slug}:inline`;
 					if (this.dryRunDocker) {
-						this.appendLog(record.id, 'system', '[dry-run] Skipping real Docker build and registering container via adapter.');
-						const existingContainers = await this.docker.listContainers(true);
-						for (const c of existingContainers) {
-							if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
-								await this.docker.removeContainer(c.id, true);
-							}
-						}
-						const created = await this.docker.createAndStartContainer({
-							name: service.containerName,
-							image: imageTag,
-							command: service.command,
-							env: runtimeEnv,
-							ports: service.ports,
-							volumes: service.volumes,
-							restartPolicy: service.restartPolicy,
-							networkName: project.networkName,
-							networkAliases: [service.networkAlias],
-							labels: commonLabels,
-						});
-						deployedContainerIds.push(created.id);
+						this.appendLog(record.id, 'system', '[dry-run] Skipping real Docker build and deploying container via adapter.');
 					} else {
 						const buildArgs: string[] = ['build', '-f', dockerfilePath, '-t', imageTag];
 						for (const [k, v] of Object.entries(buildEnv)) {
@@ -1101,33 +1351,22 @@ export class GitDeployEngine {
 							cwd: inlineDir,
 							redactTokens: Object.values(buildEnv).filter((v) => v.length > 6),
 						});
-
-						record.status = 'deploying';
-						this.updateDeploymentRecord(record);
-
-						const existingContainers = await this.docker.listContainers(true);
-						for (const c of existingContainers) {
-							if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
-								this.appendLog(record.id, 'system', `Replacing previous container ${c.name} (${c.shortId})...`);
-								await this.docker.removeContainer(c.id, true);
-							}
-						}
-
-						const created = await this.docker.createAndStartContainer({
-							name: service.containerName,
-							image: imageTag,
-							command: service.command,
-							env: runtimeEnv,
-							ports: service.ports,
-							volumes: service.volumes,
-							restartPolicy: service.restartPolicy,
-							networkName: project.networkName,
-							networkAliases: [service.networkAlias],
-							labels: commonLabels,
-						});
-						deployedContainerIds.push(created.id);
-						this.appendLog(record.id, 'system', `Container ${service.containerName} started (${created.id.slice(0, 12)}) on network ${project.networkName}.`);
 					}
+
+					record.status = 'deploying';
+					this.updateDeploymentRecord(record);
+					this.updateServiceDeploymentState(service.id, { lastDeploymentStatus: 'deploying' });
+
+					const deployedId = await this.deployContainerOptimistically({
+						project,
+						service,
+						record,
+						image: imageTag,
+						command: service.command,
+						runtimeEnv,
+						commonLabels,
+					});
+					deployedContainerIds.push(deployedId);
 				} else {
 					const composePath = path.join(inlineDir, 'compose.yml');
 					if (service.inlineCompose?.trim()) {
@@ -1214,26 +1453,19 @@ export class GitDeployEngine {
 				this.appendLog(record.id, 'system', `Injected ${Object.keys(runtimeEnv).length} runtime and ${Object.keys(buildEnv).length} build environment variable(s).`);
 
 				if (this.dryRunDocker) {
-					this.appendLog(record.id, 'system', '[dry-run] Skipping real Docker build/up and registering container via adapter.');
-					const existingContainers = await this.docker.listContainers(true);
-					for (const c of existingContainers) {
-						if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
-							await this.docker.removeContainer(c.id, true);
-						}
-					}
-					const created = await this.docker.createAndStartContainer({
-						name: service.containerName,
+					this.appendLog(record.id, 'system', '[dry-run] Skipping real Docker build/up and deploying container via adapter.');
+					record.status = 'deploying';
+					this.updateDeploymentRecord(record);
+					const deployedId = await this.deployContainerOptimistically({
+						project,
+						service,
+						record,
 						image: `xernerx-panel/${project.slug}-${service.slug}:folder`,
 						command: service.command,
-						env: runtimeEnv,
-						ports: service.ports,
-						volumes: service.volumes,
-						restartPolicy: service.restartPolicy,
-						networkName: project.networkName,
-						networkAliases: [service.networkAlias],
-						labels: commonLabels,
+						runtimeEnv,
+						commonLabels,
 					});
-					deployedContainerIds.push(created.id);
+					deployedContainerIds.push(deployedId);
 				} else if (strategy.mode === 'compose') {
 					const composeProjectName = service.containerName;
 					const composeArgs = ['compose', '-p', composeProjectName, '-f', strategy.filePath, '--env-file', envFilePath, 'up', '-d', '--build', '--remove-orphans'];
@@ -1266,29 +1498,18 @@ export class GitDeployEngine {
 
 					record.status = 'deploying';
 					this.updateDeploymentRecord(record);
+					this.updateServiceDeploymentState(service.id, { lastDeploymentStatus: 'deploying' });
 
-					const existingContainers = await this.docker.listContainers(true);
-					for (const c of existingContainers) {
-						if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
-							this.appendLog(record.id, 'system', `Replacing previous container ${c.name} (${c.shortId})...`);
-							await this.docker.removeContainer(c.id, true);
-						}
-					}
-
-					const created = await this.docker.createAndStartContainer({
-						name: service.containerName,
+					const deployedId = await this.deployContainerOptimistically({
+						project,
+						service,
+						record,
 						image: imageTag,
 						command: service.command,
-						env: runtimeEnv,
-						ports: service.ports,
-						volumes: service.volumes,
-						restartPolicy: service.restartPolicy,
-						networkName: project.networkName,
-						networkAliases: [service.networkAlias],
-						labels: commonLabels,
+						runtimeEnv,
+						commonLabels,
 					});
-					deployedContainerIds.push(created.id);
-					this.appendLog(record.id, 'system', `Container ${service.containerName} started (${created.id.slice(0, 12)}) on network ${project.networkName}.`);
+					deployedContainerIds.push(deployedId);
 				}
 			} else {
 				// Git Repository service
@@ -1330,19 +1551,18 @@ export class GitDeployEngine {
 				this.appendLog(record.id, 'system', `Injected ${Object.keys(runtimeEnv).length} runtime and ${Object.keys(buildEnv).length} build environment variable(s).`);
 
 				if (this.dryRunDocker) {
-					this.appendLog(record.id, 'system', '[dry-run] Skipping real Docker build/up and registering container via adapter.');
-					const created = await this.docker.createAndStartContainer({
-						name: service.containerName,
+					this.appendLog(record.id, 'system', '[dry-run] Skipping real Docker build/up and deploying container via adapter.');
+					record.status = 'deploying';
+					this.updateDeploymentRecord(record);
+					const deployedId = await this.deployContainerOptimistically({
+						project,
+						service,
+						record,
 						image: `xernerx-panel/${project.slug}-${service.slug}:${commit.commitSha || 'latest'}`,
-						env: runtimeEnv,
-						ports: service.ports,
-						volumes: service.volumes,
-						restartPolicy: service.restartPolicy,
-						networkName: project.networkName,
-						networkAliases: [service.networkAlias],
-						labels: commonLabels,
+						runtimeEnv,
+						commonLabels,
 					});
-					deployedContainerIds.push(created.id);
+					deployedContainerIds.push(deployedId);
 				} else if (strategy.mode === 'compose') {
 					const composeProjectName = service.containerName;
 					const composeArgs = ['compose', '-p', composeProjectName, '-f', strategy.filePath, '--env-file', envFilePath, 'up', '-d', '--build', '--remove-orphans'];
@@ -1376,28 +1596,17 @@ export class GitDeployEngine {
 
 					record.status = 'deploying';
 					this.updateDeploymentRecord(record);
+					this.updateServiceDeploymentState(service.id, { lastDeploymentStatus: 'deploying' });
 
-					const existingContainers = await this.docker.listContainers(true);
-					for (const c of existingContainers) {
-						if (c.name === service.containerName || c.labels['xernerx.panel.service'] === service.id) {
-							this.appendLog(record.id, 'system', `Replacing previous container ${c.name} (${c.shortId})...`);
-							await this.docker.removeContainer(c.id, true);
-						}
-					}
-
-					const created = await this.docker.createAndStartContainer({
-						name: service.containerName,
+					const deployedId = await this.deployContainerOptimistically({
+						project,
+						service,
+						record,
 						image: imageTag,
-						env: runtimeEnv,
-						ports: service.ports,
-						volumes: service.volumes,
-						restartPolicy: service.restartPolicy,
-						networkName: project.networkName,
-						networkAliases: [service.networkAlias],
-						labels: commonLabels,
+						runtimeEnv,
+						commonLabels,
 					});
-					deployedContainerIds.push(created.id);
-					this.appendLog(record.id, 'system', `Container ${service.containerName} started (${created.id.slice(0, 12)}) on network ${project.networkName}.`);
+					deployedContainerIds.push(deployedId);
 				}
 			}
 
@@ -1421,17 +1630,35 @@ export class GitDeployEngine {
 			this.appendLog(record.id, 'system', `Deployment succeeded in ${(record.durationMs / 1000).toFixed(1)}s.`);
 			await this.postGitHubCommitStatus(service, fullCommitSha, 'success', `Deployed in ${(record.durationMs / 1000).toFixed(1)}s`, record.id);
 		} catch (err) {
-			record.status = 'failed';
-			record.error = err instanceof Error ? err.message : String(err);
-			record.finishedAt = new Date().toISOString();
-			record.durationMs = Date.now() - startedMs;
-			this.updateDeploymentRecord(record);
-			this.updateServiceDeploymentState(service.id, {
-				lastDeploymentId: record.id,
-				lastDeploymentStatus: 'failed',
-			});
-			this.appendLog(record.id, 'stderr', `Deployment failed: ${record.error}`);
-			await this.postGitHubCommitStatus(service, fullCommitSha, 'failure', `Deployment failed: ${record.error}`, record.id);
+			if (err instanceof OptimisticRollbackError && err.keptPreviousProcess) {
+				record.status = 'rolled_back';
+				record.rolledBack = true;
+				record.error = err.message;
+				record.errorStack = err.errorStack;
+				record.finishedAt = new Date().toISOString();
+				record.durationMs = Date.now() - startedMs;
+				this.updateDeploymentRecord(record);
+				this.updateServiceDeploymentState(service.id, {
+					lastDeploymentId: record.id,
+					lastDeploymentStatus: 'running',
+				});
+				this.appendLog(record.id, 'stderr', `Deployment rolled back (${(record.durationMs / 1000).toFixed(1)}s) — previous process kept running: ${record.error}`);
+				await this.postGitHubCommitStatus(service, fullCommitSha, 'failure', `Rolled back: ${record.error}`, record.id);
+			} else {
+				record.status = 'failed';
+				record.error = err instanceof Error ? err.message : String(err);
+				record.errorStack = err instanceof OptimisticRollbackError ? err.errorStack : undefined;
+				record.finishedAt = new Date().toISOString();
+				record.durationMs = Date.now() - startedMs;
+				this.updateDeploymentRecord(record);
+				const stillRunning = (await this.getServiceContainers(service.id)).some((c) => c.state === 'running');
+				this.updateServiceDeploymentState(service.id, {
+					lastDeploymentId: record.id,
+					lastDeploymentStatus: stillRunning ? 'running' : 'failed',
+				});
+				this.appendLog(record.id, 'stderr', `Deployment failed: ${record.error}`);
+				await this.postGitHubCommitStatus(service, fullCommitSha, 'failure', `Deployment failed: ${record.error}`, record.id);
+			}
 		} finally {
 			this.activeDeployments.delete(record.id);
 			this.logBus.emit('done', record);

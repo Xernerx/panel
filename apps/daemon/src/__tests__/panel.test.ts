@@ -1106,4 +1106,90 @@ describe('Xernerx Panel Daemon', () => {
 		const downloadedEntries = parseTarArchive(zlib.gunzipSync(dlArchive.rawPayload), new Set());
 		expect(downloadedEntries.some((e) => e.path === 'config/ASF.json' && e.content?.toString('utf8') === '{"IPC":true}')).toBe(true);
 	});
+
+	it('optimistically verifies new deploys, rolls back on startup crash while keeping old container running, and cuts over when healthy', async () => {
+		const dataDir = makeTempDir('xernerx-panel-optdeploy-');
+		const mockDocker = new MockDockerAdapter();
+		const panel = await createPanelServer({
+			config: { dataDir, adminPasswordSeed: 'TestPass123!', autoPulseHeadless: false, logger: false },
+			dockerAdapter: mockDocker,
+			dryRunDocker: true,
+		});
+		servers.push(panel);
+
+		const project = await panel.gitEngine.createProject({ name: 'Canary Project' });
+		const service = panel.gitEngine.createService(project.id, {
+			name: 'worker',
+			kind: 'image',
+			image: 'node:22-alpine',
+			branch: 'main',
+			rootDir: '.',
+			buildMode: 'auto',
+			command: ['node', 'main.mjs'],
+			ports: [],
+			volumes: [],
+			restartPolicy: 'unless-stopped',
+			autoDeployWebhook: false,
+			initialEnv: [],
+			deployNow: false,
+		});
+
+		const waitForDeploy = async (deployId: string) => {
+			for (let i = 0; i < 40; i += 1) {
+				const rec = panel.gitEngine.getDeployment(deployId);
+				if (rec && (rec.status === 'running' || rec.status === 'failed' || rec.status === 'rolled_back')) {
+					return rec;
+				}
+				await new Promise((r) => setTimeout(r, 40));
+			}
+			throw new Error(`Deployment ${deployId} did not finish in time`);
+		};
+
+		// 1. First deploy succeeds -> v1 container is running
+		const dep1 = panel.gitEngine.triggerDeploy(service.id, 'manual');
+		const res1 = await waitForDeploy(dep1.id);
+		expect(res1.status).toBe('running');
+
+		const v1Containers = await panel.gitEngine.getServiceContainers(service.id);
+		expect(v1Containers.length).toBe(1);
+		const v1Id = v1Containers[0]!.id;
+		expect(v1Containers[0]!.state).toBe('running');
+
+		// 2. Second deploy crashes on startup -> rolled_back, v1 container stays running, failed candidate removed
+		mockDocker.nextContainerCrash = {
+			exitCode: 1,
+			logs: ['file:///app/main.mjs:14', 'e', '^', 'ReferenceError: e is not defined', '    at file:///app/main.mjs:14:1'],
+		};
+		const dep2 = panel.gitEngine.triggerDeploy(service.id, 'manual');
+		const res2 = await waitForDeploy(dep2.id);
+		expect(res2.status).toBe('rolled_back');
+		expect(res2.rolledBack).toBe(true);
+		expect(res2.error).toContain('ReferenceError: e is not defined');
+		expect(res2.errorStack).toContain('file:///app/main.mjs:14:1');
+
+		const afterRollbackContainers = await panel.gitEngine.getServiceContainers(service.id);
+		expect(afterRollbackContainers.length).toBe(1);
+		expect(afterRollbackContainers[0]!.id).toBe(v1Id);
+		expect(afterRollbackContainers[0]!.state).toBe('running');
+
+		// No lingering -next- candidate containers
+		const allContainersAfterRollback = await mockDocker.listContainers(true);
+		expect(allContainersAfterRollback.some((c) => c.name.includes('-next-'))).toBe(false);
+
+		// Service status remains running because previous process was kept alive
+		const svcAfterRollback = panel.gitEngine.listServices(project.id).find((s) => s.id === service.id)!;
+		expect(svcAfterRollback.lastDeploymentStatus).toBe('running');
+
+		// 3. Third deploy is healthy -> v1 stopped & replaced by v2 under the exact service containerName
+		const dep3 = panel.gitEngine.triggerDeploy(service.id, 'manual');
+		const res3 = await waitForDeploy(dep3.id);
+		expect(res3.status).toBe('running');
+
+		const v2Containers = await panel.gitEngine.getServiceContainers(service.id);
+		expect(v2Containers.length).toBe(1);
+		expect(v2Containers[0]!.id).not.toBe(v1Id);
+		expect(v2Containers[0]!.name).toBe(service.containerName);
+		expect(v2Containers[0]!.state).toBe('running');
+		expect(mockDocker.containers.has(v1Id)).toBe(false);
+	});
 });

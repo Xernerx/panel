@@ -1,10 +1,10 @@
 /** @format */
 
 import React, { useEffect, useState } from 'react';
-import { Check, Cloud, Eye, EyeOff, Globe, KeyRound, Laptop, Plus, Radio, Server, Shield, Terminal, UserPlus } from 'lucide-react';
+import { Check, Cloud, Globe, KeyRound, Laptop, Plus, Radio, Server, Shield, Terminal, UserPlus } from 'lucide-react';
 import type { PanelServerSettings, PanelUser } from '@xernerx/panel-shared';
-import { Badge, Button, Input } from '@xernerx/react-ui';
-import { XernerxLogo } from '@xernerx/react-components';
+import { Badge, Button, Card, Heading, Input, Selector } from '@xernerx/react-ui';
+import { Alert, Tabs, XERNERX_INSET_VIEWPORT_STYLE, XernerxLogo } from '@xernerx/react-components';
 import { apiFetch } from '../lib/api';
 
 interface SetupStatusResponse {
@@ -31,14 +31,12 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 	// Step 1: SSH / Host bootstrap verification
 	const [sshUser, setSshUser] = useState('root');
 	const [sshPassword, setSshPassword] = useState('');
-	const [showSshPass, setShowSshPass] = useState(false);
 
 	// Step 2: Owner User creation (Pulse or Local)
 	const [ownerMode, setOwnerMode] = useState<'pulse' | 'local'>('pulse');
 	const [localUsername, setLocalUsername] = useState('');
 	const [localDisplayName, setLocalDisplayName] = useState('');
 	const [localPassword, setLocalPassword] = useState('');
-	const [showOwnerPass, setShowOwnerPass] = useState(false);
 
 	// Pulse login fields (used in Step 2 for Pulse owner OR optionally in Step 3 for Local owner)
 	const [pulseUsername, setPulseUsername] = useState('');
@@ -207,11 +205,6 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 		}
 	};
 
-	const suiteBodyStyle: React.CSSProperties = {
-		background:
-			'radial-gradient(circle at 50% 15%, color-mix(in srgb, var(--accent) 30%, var(--foreground)) 0%, var(--foreground) 75%), linear-gradient(135deg, color-mix(in srgb, var(--accent) 20%, var(--foreground)) 0%, var(--foreground) 50%, color-mix(in srgb, var(--accent) 20%, var(--foreground)) 100%)',
-	};
-
 	const stepsMeta = [
 		{ num: 1 as const, label: 'Host SSH', icon: Terminal },
 		{ num: 2 as const, label: 'Owner User', icon: UserPlus },
@@ -219,18 +212,17 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 	];
 
 	return (
-		<div className="relative flex min-h-screen items-center justify-center p-4" style={isEmbed ? undefined : suiteBodyStyle}>
-			<div className="w-full max-w-xl rounded-3xl border border-(--accent)/30 bg-(--background)/80 p-7 sm:p-8 shadow-[0_0_40px_color-mix(in_srgb,var(--accent)_18%,transparent)] backdrop-blur-xl space-y-6">
+		<div className="relative flex min-h-screen items-center justify-center p-4" style={isEmbed ? undefined : XERNERX_INSET_VIEWPORT_STYLE}>
+			<Card size="lg" className="w-full max-w-xl border-(--accent)/30 shadow-[0_0_40px_color-mix(in_srgb,var(--accent)_18%,transparent)] space-y-6">
 				{/* Brand Header */}
 				<div className="flex items-center justify-between gap-3">
 					<div className="flex items-center gap-3.5">
 						<div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-(--accent)/30 bg-(--accent)/12 text-(--accent)">
 							<XernerxLogo className="h-7 w-7" />
 						</div>
-						<div>
-							<div className="text-[10px] font-bold tracking-[0.2em] uppercase text-(--accent)">First-Time Setup</div>
-							<h1 className="text-xl font-bold tracking-tight text-(--text)">Xernerx Panel</h1>
-						</div>
+						<Heading as="h1" size="lg" eyebrow="First-Time Setup">
+							Xernerx Panel
+						</Heading>
 					</div>
 					<Badge variant="accent">Step {step} / 3</Badge>
 				</div>
@@ -261,54 +253,37 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 					})}
 				</div>
 
-				{error && (
-					<div className="rounded-2xl border border-[var(--accent-red)]/35 bg-[var(--accent-red)]/12 px-4 py-2.5 text-xs font-semibold text-[var(--accent-red)]">
-						{error}
-					</div>
-				)}
+				{error && <Alert variant="danger" size="sm" description={error} />}
 
 				{/* STEP 1: Verify SSH / Root Password */}
 				{step === 1 && (
 					<form onSubmit={handleVerifySsh} className="space-y-4">
-						<div className="space-y-1">
-							<h2 className="text-base font-bold text-(--text)">{status?.sshAuthAvailable ? 'Verify Server SSH Password' : 'Enter Setup Bootstrap Token'}</h2>
-							<p className="text-xs text-(--text-muted)">
-								{status?.sshAuthAvailable
+						<Heading
+							as="h2"
+							size="sm"
+							subtitle={
+								status?.sshAuthAvailable
 									? 'To prove you own this server, enter its Linux SSH password (verified directly against /etc/shadow).'
-									: 'Enter the one-time setup token printed in your Xernerx Panel server logs.'}
-							</p>
-						</div>
+									: 'Enter the one-time setup token printed in your Xernerx Panel server logs.'
+							}
+						>
+							{status?.sshAuthAvailable ? 'Verify Server SSH Password' : 'Enter Setup Bootstrap Token'}
+						</Heading>
 
 						{status?.sshAuthAvailable && (
-							<div className="space-y-1.5">
-								<label className="text-xs font-semibold text-(--text-muted)">SSH Username</label>
-								<Input value={sshUser} onChange={(e) => setSshUser(e.target.value)} placeholder="root" autoComplete="username" />
-							</div>
+							<Input label="SSH Username" value={sshUser} onChange={(e) => setSshUser(e.target.value)} placeholder="root" autoComplete="username" />
 						)}
 
-						<div className="space-y-1.5">
-							<label className="text-xs font-semibold text-(--text-muted)">{status?.sshAuthAvailable ? 'SSH Password' : 'Bootstrap Token'}</label>
-							<div className="relative">
-								<Input
-									required
-									autoFocus
-									type={showSshPass ? 'text' : 'password'}
-									value={sshPassword}
-									onChange={(e) => setSshPassword(e.target.value)}
-									placeholder={status?.sshAuthAvailable ? 'Enter root / SSH password' : 'Paste setup token'}
-									autoComplete="current-password"
-									className="pr-11"
-								/>
-								<button
-									type="button"
-									tabIndex={-1}
-									onClick={() => setShowSshPass((v) => !v)}
-									className="absolute right-3.5 top-1/2 -translate-y-1/2 cursor-pointer text-(--text-muted) hover:text-(--text)"
-								>
-									{showSshPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-								</button>
-							</div>
-						</div>
+						<Input
+							variant="password"
+							label={status?.sshAuthAvailable ? 'SSH Password' : 'Bootstrap Token'}
+							required
+							autoFocus
+							value={sshPassword}
+							onChange={(e) => setSshPassword(e.target.value)}
+							placeholder={status?.sshAuthAvailable ? 'Enter root / SSH password' : 'Paste setup token'}
+							autoComplete="current-password"
+						/>
 
 						<Button type="submit" size="lg" loading={busy} className="w-full">
 							<KeyRound className="h-4 w-4" /> {busy ? 'Verifying...' : 'Verify & Continue'}
@@ -319,67 +294,44 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 				{/* STEP 2: Create Owner Account (Pulse or Local) */}
 				{step === 2 && (
 					<form onSubmit={handleCreateOwner} className="space-y-4">
-						<div className="space-y-1">
-							<h2 className="text-base font-bold text-(--text)">Create Owner Account</h2>
-							<p className="text-xs text-(--text-muted)">Choose how you want to sign in to this Panel. You can add more users with custom permissions later.</p>
-						</div>
+						<Heading
+							as="h2"
+							size="sm"
+							subtitle="Choose how you want to sign in to this Panel. You can add more users with custom permissions later."
+						>
+							Create Owner Account
+						</Heading>
 
-						<div className="grid grid-cols-2 gap-1.5 rounded-2xl border border-(--border)/12 bg-(--foreground)/60 p-1 text-xs">
-							<button
-								type="button"
-								onClick={() => {
-									setOwnerMode('pulse');
-									setError(null);
-								}}
-								className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-xl py-2 font-semibold transition ${
-									ownerMode === 'pulse' ? 'bg-(--accent) text-(--accent-contrast) shadow-sm' : 'text-(--text-muted) hover:text-(--text)'
-								}`}
-							>
-								<Cloud className="h-3.5 w-3.5" /> Xernerx Pulse Account
-							</button>
-							<button
-								type="button"
-								onClick={() => {
-									setOwnerMode('local');
-									setError(null);
-								}}
-								className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-xl py-2 font-semibold transition ${
-									ownerMode === 'local' ? 'bg-(--accent) text-(--accent-contrast) shadow-sm' : 'text-(--text-muted) hover:text-(--text)'
-								}`}
-							>
-								<Shield className="h-3.5 w-3.5" /> Local Account
-							</button>
-						</div>
+						<Tabs
+							variant="primary"
+							size="sm"
+							fullWidth
+							activeTab={ownerMode}
+							onChange={(id) => {
+								setOwnerMode(id as 'pulse' | 'local');
+								setError(null);
+							}}
+							tabs={[
+								{ id: 'pulse', label: 'Xernerx Pulse Account', icon: <Cloud className="h-3.5 w-3.5" /> },
+								{ id: 'local', label: 'Local Account', icon: <Shield className="h-3.5 w-3.5" /> },
+							]}
+						/>
 
 						{ownerMode === 'pulse' ? (
 							<div className="space-y-3">
-								<div className="flex items-center gap-2 rounded-xl border border-(--accent)/30 bg-(--accent)/10 px-3 py-2 text-xs text-(--text-muted)">
-									<Cloud className="h-3.5 w-3.5 shrink-0 text-(--accent)" />
-									<span>
-										Connects to official <strong className="text-(--text)">Xernerx Pulse Cloud</strong> (<code>pulse.xernerx.com</code>)
-									</span>
-								</div>
+								<Alert variant="primary" size="sm" icon={<Cloud className="h-4 w-4" />}>
+									Connects to official <strong className="text-(--text)">Xernerx Pulse Cloud</strong> (<code>pulse.xernerx.com</code>)
+								</Alert>
 
 								<Input required value={pulseUsername} onChange={(e) => setPulseUsername(e.target.value)} placeholder="Pulse username" autoComplete="username" />
-								<div className="relative">
-									<Input
-										required
-										type={showOwnerPass ? 'text' : 'password'}
-										value={pulsePassword}
-										onChange={(e) => setPulsePassword(e.target.value)}
-										placeholder="Pulse password"
-										autoComplete="current-password"
-										className="pr-11"
-									/>
-									<button
-										type="button"
-										tabIndex={-1}
-										onClick={() => setShowOwnerPass((v) => !v)}
-										className="absolute right-3.5 top-1/2 -translate-y-1/2 cursor-pointer text-(--text-muted) hover:text-(--text)"
-									>
-										{showOwnerPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-									</button>
-								</div>
+								<Input
+									variant="password"
+									required
+									value={pulsePassword}
+									onChange={(e) => setPulsePassword(e.target.value)}
+									placeholder="Pulse password"
+									autoComplete="current-password"
+								/>
 								<p className="text-[11px] text-(--text-muted)">
 									Using your Pulse account will also automatically configure <strong>Pulse Headless (:4050)</strong> in the next step.
 								</p>
@@ -396,26 +348,15 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 									/>
 									<Input value={localDisplayName} onChange={(e) => setLocalDisplayName(e.target.value)} placeholder="Display name (optional)" />
 								</div>
-								<div className="relative">
-									<Input
-										required
-										minLength={8}
-										type={showOwnerPass ? 'text' : 'password'}
-										value={localPassword}
-										onChange={(e) => setLocalPassword(e.target.value)}
-										placeholder="Password (min 8 characters)"
-										autoComplete="new-password"
-										className="pr-11"
-									/>
-									<button
-										type="button"
-										tabIndex={-1}
-										onClick={() => setShowOwnerPass((v) => !v)}
-										className="absolute right-3.5 top-1/2 -translate-y-1/2 cursor-pointer text-(--text-muted) hover:text-(--text)"
-									>
-										{showOwnerPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-									</button>
-								</div>
+								<Input
+									variant="password"
+									required
+									minLength={8}
+									value={localPassword}
+									onChange={(e) => setLocalPassword(e.target.value)}
+									placeholder="Password (min 8 characters)"
+									autoComplete="new-password"
+								/>
 							</div>
 						)}
 
@@ -431,115 +372,104 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 				{/* STEP 3: Server Name, Cloudflare Domain & Pulse Headless (:4050) */}
 				{step === 3 && (
 					<form onSubmit={handleCompleteSetup} className="space-y-4">
-						<div className="space-y-1">
-							<h2 className="text-base font-bold text-(--text)">Server &amp; Pulse Setup</h2>
-							<p className="text-xs text-(--text-muted)">Configure this server&apos;s identity, optional Cloudflare domain, and Pulse Headless (:4050).</p>
-						</div>
+						<Heading
+							as="h2"
+							size="sm"
+							subtitle="Configure this server's identity, optional Cloudflare domain, and Pulse Headless (:4050)."
+						>
+							Server &amp; Pulse Setup
+						</Heading>
 
 						<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-							<div className="space-y-1.5">
-								<label className="text-xs font-semibold text-(--text-muted)">Server Name</label>
-								<Input required value={serverName} onChange={(e) => setServerName(e.target.value)} placeholder="three-dummi" />
-							</div>
-							<div className="space-y-1.5">
-								<label className="text-xs font-semibold text-(--text-muted) flex items-center gap-1">
-									<Globe className="h-3.5 w-3.5 text-(--accent)" /> Cloudflare Domain (optional)
-								</label>
-								<Input
-									value={cloudflareDomain}
-									onChange={(e) => setCloudflareDomain(e.target.value)}
-									placeholder="panel.yourdomain.com"
-									className="font-mono text-xs"
-								/>
-							</div>
+							<Input label="Server Name" required value={serverName} onChange={(e) => setServerName(e.target.value)} placeholder="three-dummi" />
+							<Input
+								label={
+									<span className="inline-flex items-center gap-1">
+										<Globe className="h-3.5 w-3.5 text-(--accent)" /> Cloudflare Domain (optional)
+									</span>
+								}
+								value={cloudflareDomain}
+								onChange={(e) => setCloudflareDomain(e.target.value)}
+								placeholder="panel.yourdomain.com"
+								className="font-mono text-xs"
+							/>
 						</div>
 
 						{/* Pulse Headless (:4050) setup block */}
-						<div className="rounded-2xl border border-(--border)/15 bg-(--foreground)/55 p-4 space-y-3">
-							<div className="flex items-center justify-between gap-2">
-								<div className="flex items-center gap-2 text-xs font-bold text-(--text)">
-									<Radio className="h-4 w-4 text-(--accent)" />
-									<span>Pulse Headless Companion (:{status?.headlessPort ?? 4050})</span>
-								</div>
-								{pulseConnectedInWizard && <Badge variant="green">Pulse Account Ready</Badge>}
-							</div>
+						<Card
+							variant="recessed"
+							size="sm"
+							title={`Pulse Headless Companion (:${status?.headlessPort ?? 4050})`}
+							icon={<Radio className="h-4 w-4 text-(--accent)" />}
+							headerActions={pulseConnectedInWizard ? <Badge variant="green">Pulse Account Ready</Badge> : undefined}
+						>
+							<div className="space-y-3">
+								{ownerMode === 'local' && !pulseConnectedInWizard && (
+									<div className="space-y-3">
+										<Tabs
+											variant="primary"
+											size="sm"
+											fullWidth
+											activeTab={pulseChoiceForLocal}
+											onChange={(id) => setPulseChoiceForLocal(id as 'localhost' | 'pulse')}
+											tabs={[
+												{ id: 'localhost', label: 'Localhost / Standalone', icon: <Laptop className="h-3.5 w-3.5" /> },
+												{ id: 'pulse', label: 'Login to Pulse', icon: <Cloud className="h-3.5 w-3.5" /> },
+											]}
+										/>
 
-							{ownerMode === 'local' && !pulseConnectedInWizard && (
-								<div className="space-y-3">
-									<div className="grid grid-cols-2 gap-1.5 rounded-xl border border-(--border)/12 bg-(--background)/60 p-1 text-xs">
-										<button
-											type="button"
-											onClick={() => setPulseChoiceForLocal('localhost')}
-											className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg py-1.5 font-semibold ${
-												pulseChoiceForLocal === 'localhost' ? 'bg-(--accent) text-(--accent-contrast)' : 'text-(--text-muted)'
-											}`}
-										>
-											<Laptop className="h-3.5 w-3.5" /> Localhost / Standalone
-										</button>
-										<button
-											type="button"
-											onClick={() => setPulseChoiceForLocal('pulse')}
-											className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg py-1.5 font-semibold ${
-												pulseChoiceForLocal === 'pulse' ? 'bg-(--accent) text-(--accent-contrast)' : 'text-(--text-muted)'
-											}`}
-										>
-											<Cloud className="h-3.5 w-3.5" /> Login to Pulse
-										</button>
-									</div>
-
-									{pulseChoiceForLocal === 'localhost' ? (
-										<p className="text-xs text-(--text-muted)">
-											Panel will run in standalone/localhost mode. You can connect Xernerx Pulse and configure <code>:4050</code> anytime later under
-											Settings.
-										</p>
-									) : (
-										<div className="space-y-2.5">
-											<div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-												<Input value={pulseUsername} onChange={(e) => setPulseUsername(e.target.value)} placeholder="Pulse username" />
-												<Input type="password" value={pulsePassword} onChange={(e) => setPulsePassword(e.target.value)} placeholder="Pulse password" />
+										{pulseChoiceForLocal === 'localhost' ? (
+											<p className="text-xs text-(--text-muted)">
+												Panel will run in standalone/localhost mode. You can connect Xernerx Pulse and configure <code>:4050</code> anytime later under
+												Settings.
+											</p>
+										) : (
+											<div className="space-y-2.5">
+												<div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+													<Input value={pulseUsername} onChange={(e) => setPulseUsername(e.target.value)} placeholder="Pulse username" />
+													<Input variant="password" value={pulsePassword} onChange={(e) => setPulsePassword(e.target.value)} placeholder="Pulse password" />
+												</div>
+												<Button type="button" size="sm" variant="secondary" loading={busy} onClick={() => void handleStep3PulseLogin()}>
+													Sign In to Pulse &amp; Load Sites
+												</Button>
 											</div>
-											<Button size="sm" variant="secondary" loading={busy} onClick={() => void handleStep3PulseLogin()}>
-												Sign In to Pulse &amp; Load Sites
+										)}
+									</div>
+								)}
+
+								{pulseConnectedInWizard && (
+									<div className="space-y-2.5">
+										<p className="text-xs text-(--text-muted)">
+											Select a Pulse Site to automatically enroll <strong>Pulse Headless (:4050)</strong> &amp; link this server:
+										</p>
+										<Selector
+											variant="single"
+											value={selectedSiteId}
+											onChange={setSelectedSiteId}
+											options={[
+												{ value: '', label: 'No Site (Cloud / Panel only)' },
+												...pulseSites.map((s) => ({ value: s.id, label: `Site: ${s.name}` })),
+											]}
+										/>
+										<div className="flex gap-2">
+											<Input
+												size="sm"
+												value={newSiteName}
+												onChange={(e) => setNewSiteName(e.target.value)}
+												placeholder="Or create a new Site (e.g. Linode)"
+												className="flex-1"
+											/>
+											<Button type="button" size="sm" variant="secondary" loading={creatingSite} disabled={!newSiteName.trim()} onClick={() => void handleCreatePulseSite()}>
+												<Plus className="h-3.5 w-3.5" /> Create Site
 											</Button>
 										</div>
-									)}
-								</div>
-							)}
-
-							{pulseConnectedInWizard && (
-								<div className="space-y-2.5">
-									<p className="text-xs text-(--text-muted)">
-										Select a Pulse Site to automatically enroll <strong>Pulse Headless (:4050)</strong> &amp; link this server:
-									</p>
-									<select
-										value={selectedSiteId}
-										onChange={(e) => setSelectedSiteId(e.target.value)}
-										className="h-10 w-full rounded-2xl border border-(--border)/15 bg-(--background)/75 px-3.5 text-sm text-(--text) outline-none focus:border-(--accent)/60"
-									>
-										<option value="">No Site (Cloud / Panel only)</option>
-										{pulseSites.map((s) => (
-											<option key={s.id} value={s.id}>
-												Site: {s.name}
-											</option>
-										))}
-									</select>
-									<div className="flex gap-2">
-										<Input
-											value={newSiteName}
-											onChange={(e) => setNewSiteName(e.target.value)}
-											placeholder="Or create a new Site (e.g. Linode)"
-											className="h-9 text-xs"
-										/>
-										<Button size="sm" variant="secondary" loading={creatingSite} disabled={!newSiteName.trim()} onClick={() => void handleCreatePulseSite()}>
-											<Plus className="h-3.5 w-3.5" /> Create Site
-										</Button>
 									</div>
-								</div>
-							)}
-						</div>
+								)}
+							</div>
+						</Card>
 
 						<div className="flex items-center justify-between pt-1">
-							<Button variant="ghost" size="sm" onClick={() => setStep(2)}>
+							<Button type="button" ghost size="sm" onClick={() => setStep(2)}>
 								Back
 							</Button>
 							<Button type="submit" size="lg" loading={busy}>
@@ -550,27 +480,22 @@ export function SetupWizard({ isEmbed, onCompleted }: { isEmbed: boolean; onComp
 				)}
 
 				<div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 border-t border-(--border)/10 pt-3 text-[10.5px] text-(--text-muted)">
-					<a href="https://xernerx.com/terms" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
-						Terms
-					</a>
-					<span aria-hidden="true">·</span>
-					<a href="https://xernerx.com/privacy" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
-						Privacy
-					</a>
-					<span aria-hidden="true">·</span>
-					<a href="https://xernerx.com/cookies" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
-						Cookies
-					</a>
-					<span aria-hidden="true">·</span>
-					<a href="https://xernerx.com/security" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
-						Security
-					</a>
-					<span aria-hidden="true">·</span>
-					<a href="https://xernerx.com/license" target="_blank" rel="noopener noreferrer" className="transition hover:text-(--text)">
-						License
-					</a>
+					{[
+						{ label: 'Terms', href: 'https://xernerx.com/terms' },
+						{ label: 'Privacy', href: 'https://xernerx.com/privacy' },
+						{ label: 'Cookies', href: 'https://xernerx.com/cookies' },
+						{ label: 'Security', href: 'https://xernerx.com/security' },
+						{ label: 'License', href: 'https://xernerx.com/license' },
+					].map((link, idx) => (
+						<React.Fragment key={link.href}>
+							{idx > 0 && <span aria-hidden="true">·</span>}
+							<Button variant="link" ghost inline linkIcon={false} size="xs" href={link.href} target="_blank" rel="noopener noreferrer" className="text-[10.5px]!">
+								{link.label}
+							</Button>
+						</React.Fragment>
+					))}
 				</div>
-			</div>
+			</Card>
 		</div>
 	);
 }

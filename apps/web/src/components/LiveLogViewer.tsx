@@ -1,84 +1,50 @@
 /** @format */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Clock, Copy, Download, Pause, Play, RefreshCw, Search, Tag, Trash2 } from 'lucide-react';
+import { AlertOctagon, CheckCircle2, Download, History, Layers, RefreshCw, RotateCw, Square, Terminal as TerminalIcon } from 'lucide-react';
+import type { ContainerLogEvent } from '@xernerx/panel-shared';
+import { useSafeToast } from '@xernerx/react-providers';
+import { Badge, Button, Card } from '@xernerx/react-ui';
+import { Drawer, EmptyState, Tabs, Terminal, type TerminalLine, type TerminalLineType, type TerminalStatus, stripAnsi } from '@xernerx/react-components';
 import { buildWsUrl } from '../lib/api';
-import { classifyLogSeverity, hasAnsiCodes, isNativeXernerxTerminalLine, parseAnsi, stripAnsi, type TerminalLogSeverity } from '../lib/ansi';
+import { classifyLogSeverity, isNativeXernerxTerminalLine } from '../lib/ansi';
 
 export interface LogLineItem {
 	stream: 'stdout' | 'stderr' | 'system';
 	line: string;
 	timestamp: string;
+	event?: ContainerLogEvent;
 }
 
 export interface StreamDonePayload {
-	deployment?: { id: string; status: string };
+	deployment?: {
+		id: string;
+		status: string;
+		rolledBack?: boolean;
+		error?: string;
+		errorStack?: string;
+	};
 	error?: string;
 }
 
-interface LogGroup {
-	id: string;
-	stream: 'stdout' | 'stderr' | 'system';
-	timestamp: string;
-	lastTsMs: number;
-	severity: TerminalLogSeverity;
-	isNativeTerminal: boolean;
-	items: LogLineItem[];
+interface ProcessRun {
+	index: number;
+	status: 'running' | 'crashed' | 'oom' | 'exited' | 'stopped';
+	exitCode?: number;
+	oomKilled?: boolean;
+	restarting?: boolean;
+	execDurationSec?: number;
+	startedAt?: string;
+	endedAt?: string;
+	errorPreview?: string;
+	crashLines: LogLineItem[];
+	lines: LogLineItem[];
 }
 
-const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
 const SAME_CALL_WINDOW_MS = 40;
 
-const SEVERITY_RANK: Record<TerminalLogSeverity, number> = {
-	debug: 0,
-	info: 1,
-	success: 2,
-	warn: 3,
-	error: 4,
-};
-
-const SEVERITY_META: Record<
-	TerminalLogSeverity,
-	{ symbol: string; symbolClass: string; fallbackTextClass: string; railClass: string; badgeClass: string }
-> = {
-	info: {
-		symbol: 'ℹ',
-		symbolClass: 'text-[#60a5fa]',
-		fallbackTextClass: 'text-zinc-200',
-		railClass: 'border-[#60a5fa]/45',
-		badgeClass: 'text-[#60a5fa]/70',
-	},
-	success: {
-		symbol: '✔',
-		symbolClass: 'text-[#4ade80]',
-		fallbackTextClass: 'text-emerald-300',
-		railClass: 'border-[#4ade80]/50',
-		badgeClass: 'text-[#4ade80]/70',
-	},
-	warn: {
-		symbol: '⚠',
-		symbolClass: 'text-[#facc15]',
-		fallbackTextClass: 'text-amber-200',
-		railClass: 'border-[#facc15]/50',
-		badgeClass: 'text-[#facc15]/70',
-	},
-	error: {
-		symbol: '✖',
-		symbolClass: 'text-[#f87171]',
-		fallbackTextClass: 'text-rose-300',
-		railClass: 'border-[#f87171]/55',
-		badgeClass: 'text-[#f87171]/70',
-	},
-	debug: {
-		symbol: 'ℹ',
-		symbolClass: 'text-zinc-500',
-		fallbackTextClass: 'text-zinc-400',
-		railClass: 'border-zinc-600/60',
-		badgeClass: 'text-zinc-500',
-	},
-};
-
-function formatClockTime(iso: string): string {
+function formatClockTime(iso?: string): string {
+	if (!iso) return '';
 	const d = new Date(iso);
 	if (Number.isNaN(d.getTime())) {
 		return iso.slice(11, 19) || '';
@@ -91,83 +57,282 @@ function parseTimestampMs(iso: string): number {
 	return Number.isNaN(ms) ? NaN : ms;
 }
 
-function groupLogLines(lines: LogLineItem[]): LogGroup[] {
-	const groups: LogGroup[] = [];
-
-	for (let i = 0; i < lines.length; i += 1) {
-		const item = lines[i]!;
-		const tsMs = parseTimestampMs(item.timestamp);
-		const nativeTerminal = isNativeXernerxTerminalLine(item.line);
-		const plain = stripAnsi(item.line);
-		const isBuildKitStep = /^#\d+\s+/.test(plain.trimStart());
-		const severity = classifyLogSeverity(item.line, item.stream);
-
-		const prev = groups[groups.length - 1];
-		const canJoin =
-			prev &&
-			prev.stream === item.stream &&
-			!prev.isNativeTerminal &&
-			!nativeTerminal &&
-			!isBuildKitStep &&
-			!Number.isNaN(prev.lastTsMs) &&
-			!Number.isNaN(tsMs) &&
-			tsMs - prev.lastTsMs >= 0 &&
-			tsMs - prev.lastTsMs <= SAME_CALL_WINDOW_MS;
-
-		if (canJoin) {
-			prev.items.push(item);
-			prev.lastTsMs = tsMs;
-			if (SEVERITY_RANK[severity] > SEVERITY_RANK[prev.severity]) {
-				prev.severity = severity;
-			}
-		} else {
-			groups.push({
-				id: `${item.timestamp}-${i}`,
-				stream: item.stream,
-				timestamp: item.timestamp,
-				lastTsMs: tsMs,
-				severity,
-				isNativeTerminal: nativeTerminal,
-				items: [item],
-			});
-		}
+function formatRunDuration(run: ProcessRun): string {
+	if (run.execDurationSec !== undefined) {
+		if (run.execDurationSec < 60) return `${Math.round(run.execDurationSec)}s`;
+		const m = Math.floor(run.execDurationSec / 60);
+		const s = Math.round(run.execDurationSec % 60);
+		return `${m}m ${s}s`;
 	}
-
-	// Trim empty leading/trailing lines inside each group so stack traces don't start with an empty row
-	const cleaned: LogGroup[] = [];
-	for (const g of groups) {
-		let start = 0;
-		let end = g.items.length;
-		while (start < end && stripAnsi(g.items[start]!.line).trim() === '') start += 1;
-		while (end > start && stripAnsi(g.items[end - 1]!.line).trim() === '') end -= 1;
-		if (start < end) {
-			cleaned.push({ ...g, items: g.items.slice(start, end) });
-		}
+	if (run.startedAt && run.endedAt) {
+		const diffSec = Math.max(0, Math.round((Date.parse(run.endedAt) - Date.parse(run.startedAt)) / 1000));
+		if (diffSec < 60) return `${diffSec}s`;
+		return `${Math.floor(diffSec / 60)}m ${diffSec % 60}s`;
 	}
-
-	return cleaned;
+	return '';
 }
 
-function AnsiMessage({ text, fallbackClass }: { text: string; fallbackClass: string }) {
-	const segments = useMemo(() => parseAnsi(text), [text]);
-	const styled = useMemo(() => hasAnsiCodes(text), [text]);
+function mapSeverityToLineType(item: LogLineItem): TerminalLineType {
+	if (item.event) {
+		if (item.event.kind === 'crash' || item.event.kind === 'oom') return 'stderr';
+		if (item.event.kind === 'exit') return 'warning';
+		if (item.event.kind === 'restart' || item.event.kind === 'start') return 'system';
+		if (item.event.kind === 'stop') return 'warning';
+	}
+	if (item.stream === 'system') return 'system';
+	const sev = classifyLogSeverity(item.line, item.stream);
+	if (sev === 'error') return 'stderr';
+	if (sev === 'warn') return 'warning';
+	if (sev === 'success') return 'success';
+	if (sev === 'debug') return 'stdout';
+	return 'info';
+}
 
-	if (segments.length === 0) {
-		return <span className={fallbackClass}>&nbsp;</span>;
+function buildTerminalLines(items: LogLineItem[], scopeLabel: string): TerminalLine[] {
+	const out: TerminalLine[] = [];
+	let currentGroupId: string | undefined;
+	let prevStream: LogLineItem['stream'] | null = null;
+	let prevTsMs = NaN;
+	let prevWasNative = false;
+	let prevWasEvent = false;
+
+	for (let i = 0; i < items.length; i += 1) {
+		const item = items[i]!;
+		const tsMs = parseTimestampMs(item.timestamp);
+		const isEvent = Boolean(item.event);
+		const isNative = !isEvent && isNativeXernerxTerminalLine(item.line);
+		const plain = stripAnsi(item.line);
+		const isBuildKitStep = /^#\d+\s+/.test(plain.trimStart());
+
+		const canJoin =
+			!isEvent &&
+			!prevWasEvent &&
+			!isNative &&
+			!prevWasNative &&
+			!isBuildKitStep &&
+			prevStream === item.stream &&
+			!Number.isNaN(prevTsMs) &&
+			!Number.isNaN(tsMs) &&
+			tsMs - prevTsMs >= 0 &&
+			tsMs - prevTsMs <= SAME_CALL_WINDOW_MS;
+
+		if (!canJoin) {
+			currentGroupId = isNative || isEvent ? undefined : `grp-${item.timestamp}-${i}`;
+		}
+
+		const isCriticalEvent = isEvent && (item.event?.kind === 'crash' || item.event?.kind === 'oom');
+		const prefix = isEvent ? (isCriticalEvent ? 'CRITICAL' : 'DOCKER') : isNative ? undefined : scopeLabel || undefined;
+		const displayText = isCriticalEvent ? item.line.replace(/^CRITICAL\s*[·:-]\s*/i, '') : item.line;
+
+		out.push({
+			id: `${item.timestamp}-${i}`,
+			text: displayText,
+			type: mapSeverityToLineType(item),
+			timestamp: formatClockTime(item.timestamp),
+			prefix,
+			groupId: currentGroupId,
+		});
+
+		prevStream = item.stream;
+		prevTsMs = tsMs;
+		prevWasNative = isNative;
+		prevWasEvent = isEvent;
 	}
 
+	return out;
+}
+
+function pickErrorPreview(stderrLines: LogLineItem[]): string | undefined {
+	const cleaned = stderrLines
+		.filter((l) => !l.event)
+		.map((l) => stripAnsi(l.line).trim())
+		.filter(Boolean);
+	if (cleaned.length === 0) return undefined;
+	const explicitErr = cleaned.find((l) => /\b(error|exception|fatal|panic|traceback|throw)\b/i.test(l));
+	if (explicitErr && cleaned[0] && explicitErr !== cleaned[0]) {
+		return `${explicitErr} (${cleaned[0]})`;
+	}
+	return explicitErr || cleaned[0];
+}
+
+function extractCrashLines(runLines: LogLineItem[]): LogLineItem[] {
+	// Collect trailing stderr/error lines leading up to the crash/oom event (preserving full stack traces)
+	const crashItems = runLines.filter((l) => l.stream === 'stderr' || l.event?.kind === 'crash' || l.event?.kind === 'oom');
+	if (crashItems.length > 0) return crashItems.slice(-80);
+	// Fallback: last 15 lines before exit
+	return runLines.slice(-15);
+}
+
+function segmentProcessRuns(lines: LogLineItem[]): ProcessRun[] {
+	const hasLifecycle = lines.some((l) => Boolean(l.event));
+	if (!hasLifecycle) return [];
+
+	const runs: ProcessRun[] = [];
+	let current: ProcessRun | null = null;
+
+	const ensureCurrent = (startedAt?: string): ProcessRun => {
+		if (!current) {
+			current = {
+				index: runs.length + 1,
+				status: 'running',
+				startedAt,
+				crashLines: [],
+				lines: [],
+			};
+			runs.push(current);
+		}
+		return current;
+	};
+
+	const finalizeRun = (run: ProcessRun) => {
+		if (run.status === 'crashed' || run.status === 'oom') {
+			run.crashLines = extractCrashLines(run.lines);
+			run.errorPreview = pickErrorPreview(run.crashLines);
+		}
+	};
+
+	for (const item of lines) {
+		const ev = item.event;
+		if (ev && (ev.kind === 'start' || ev.kind === 'restart')) {
+			if (!current || current.lines.length > 0 || current.status !== 'running') {
+				if (current) finalizeRun(current);
+				current = {
+					index: runs.length + 1,
+					status: 'running',
+					startedAt: item.timestamp,
+					crashLines: [],
+					lines: [item],
+				};
+				runs.push(current);
+			} else {
+				current.startedAt = current.startedAt || item.timestamp;
+				current.lines.push(item);
+			}
+			continue;
+		}
+
+		const run = ensureCurrent(item.timestamp);
+		run.lines.push(item);
+
+		if (ev && (ev.kind === 'crash' || ev.kind === 'oom' || ev.kind === 'exit' || ev.kind === 'stop')) {
+			run.endedAt = item.timestamp;
+			run.exitCode = ev.exitCode;
+			run.oomKilled = ev.oomKilled;
+			run.restarting = ev.restarting;
+			run.execDurationSec = ev.execDurationSec;
+			run.status = ev.kind === 'oom' ? 'oom' : ev.kind === 'crash' ? 'crashed' : ev.kind === 'stop' ? 'stopped' : 'exited';
+			finalizeRun(run);
+			current = null;
+		}
+	}
+
+	return runs;
+}
+
+function RunDrawerCard({
+	run,
+	isLatest,
+	defaultOpen,
+	scopeLabel,
+	onFocusInTerminal,
+}: {
+	run: ProcessRun;
+	isLatest: boolean;
+	defaultOpen: boolean;
+	scopeLabel: string;
+	onFocusInTerminal: () => void;
+}) {
+	const isCritical = run.status === 'crashed' || run.status === 'oom';
+	const hasCrashBlock = isCritical && run.crashLines.length > 0 && run.crashLines.length < run.lines.length;
+	const [tab, setTab] = useState<'stack' | 'full'>(hasCrashBlock ? 'stack' : 'full');
+
+	const dur = formatRunDuration(run);
+	const timeRange =
+		run.startedAt && run.endedAt
+			? `${formatClockTime(run.startedAt)} – ${formatClockTime(run.endedAt)}`
+			: formatClockTime(run.startedAt || run.endedAt);
+
+	const badgeProps =
+		run.status === 'oom'
+			? { variant: 'danger' as const, label: `OOM · exit ${run.exitCode ?? 137}`, icon: <AlertOctagon className="h-3 w-3" /> }
+			: run.status === 'crashed'
+				? { variant: 'danger' as const, label: `CRITICAL · exit ${run.exitCode ?? 1}`, icon: <AlertOctagon className="h-3 w-3" /> }
+				: run.status === 'exited'
+					? { variant: 'warning' as const, label: `Exited · code ${run.exitCode ?? 0}`, icon: <CheckCircle2 className="h-3 w-3" /> }
+					: run.status === 'stopped'
+						? { variant: 'muted' as const, label: 'Stopped', icon: <Square className="h-3 w-3" /> }
+						: { variant: 'green' as const, label: 'Running', icon: undefined };
+
+	const activeLines = useMemo(
+		() => buildTerminalLines(hasCrashBlock && tab === 'stack' ? run.crashLines : run.lines, scopeLabel),
+		[hasCrashBlock, tab, run.crashLines, run.lines, scopeLabel]
+	);
+
 	return (
-		<span className={`${styled ? 'text-zinc-100' : fallbackClass} break-all whitespace-pre-wrap`}>
-			{segments.map((seg, i) =>
-				seg.style ? (
-					<span key={i} style={seg.style}>
-						{seg.text}
+		<Card
+			size="sm"
+			variant={isCritical ? 'danger' : 'default'}
+			collapsible
+			defaultOpen={defaultOpen}
+			title={
+				<span className="inline-flex items-center gap-2">
+					<span>Run #{run.index}</span>
+					{isLatest && (
+						<Badge variant="accent" size="sm">
+							Latest
+						</Badge>
+					)}
+				</span>
+			}
+			description={
+				<span className="flex flex-col gap-1">
+					<span className="font-mono text-[11px]">
+						{timeRange}
+						{dur ? ` · ${dur}` : ''} · {run.lines.length} line{run.lines.length === 1 ? '' : 's'}
+						{run.restarting ? ' · Docker restarted' : ''}
 					</span>
-				) : (
-					<React.Fragment key={i}>{seg.text}</React.Fragment>
-				)
-			)}
-		</span>
+					{run.errorPreview && <span className="truncate font-mono text-[11px] text-[var(--accent-red)]">{run.errorPreview}</span>}
+				</span>
+			}
+			headerActions={
+				<Badge variant={badgeProps.variant} size="sm" dot={run.status === 'running'} icon={badgeProps.icon}>
+					{badgeProps.label}
+				</Badge>
+			}
+		>
+			<div className="space-y-2.5 pt-1">
+				{hasCrashBlock && (
+					<Tabs
+						variant="secondary"
+						size="sm"
+						fullWidth
+						activeTab={tab}
+						onChange={(id) => setTab(id as 'stack' | 'full')}
+						tabs={[
+							{ id: 'stack', label: `Error & Stack (${run.crashLines.length})`, icon: <AlertOctagon className="h-3 w-3" /> },
+							{ id: 'full', label: `Full Log (${run.lines.length})`, icon: <TerminalIcon className="h-3 w-3" /> },
+						]}
+					/>
+				)}
+				<Terminal
+					ansi
+					copyLine
+					showTimestamps
+					copyable
+					autoScroll
+					maxHeight="18rem"
+					size="sm"
+					lines={activeLines}
+					status={isCritical ? 'error' : run.status === 'running' ? 'running' : 'idle'}
+					ariaLabel={`Run #${run.index} logs`}
+				/>
+				<div className="flex justify-end">
+					<Button size="xs" variant="secondary" shape="pill" onClick={onFocusInTerminal}>
+						{isLatest ? 'Focus Live Run' : `Open Run #${run.index} in Terminal`}
+					</Button>
+				</div>
+			</div>
+		</Card>
 	);
 }
 
@@ -196,24 +361,26 @@ export function LiveLogViewer({
 	onStreamDone?: (payload?: StreamDonePayload) => void;
 	onStreamError?: (error: string) => void;
 }) {
+	const { toast } = useSafeToast();
 	const [lines, setLines] = useState<LogLineItem[]>(initialLogs || []);
 	const [connected, setConnected] = useState(false);
 	const [streamEnded, setStreamEnded] = useState(false);
 	const [doneStatus, setDoneStatus] = useState<string | null>(null);
 	const [reconnecting, setReconnecting] = useState(false);
 	const [containerMissing, setContainerMissing] = useState(false);
-	const [follow, setFollow] = useState(true);
-	const [showPrefix, setShowPrefix] = useState(true);
-	const [showTimestamps, setShowTimestamps] = useState(true);
-	const [filter, setFilter] = useState('');
-	const [copied, setCopied] = useState(false);
-	const [copiedKey, setCopiedKey] = useState<string | null>(null);
-	const copiedTimerRef = useRef<number | null>(null);
 	const [manualReconnect, setManualReconnect] = useState(0);
-	const [spinnerFrame, setSpinnerFrame] = useState(0);
-	const containerRef = useRef<HTMLDivElement | null>(null);
+
+	// Process runs drawer & run focus state
+	const [runsDrawerOpen, setRunsDrawerOpen] = useState(false);
+	const [runViewMode, setRunViewMode] = useState<'current' | 'all'>('current');
+	const [focusedRunIndex, setFocusedRunIndex] = useState<number | null>(null);
+
 	const onStreamDoneRef = useRef(onStreamDone);
 	const onStreamErrorRef = useRef(onStreamError);
+	const toastRef = useRef(toast);
+	const linesRef = useRef<LogLineItem[]>(lines);
+	const wsConnectedAtMsRef = useRef<number>(Date.now());
+	const lastCrashToastAtRef = useRef<number>(0);
 
 	useEffect(() => {
 		onStreamDoneRef.current = onStreamDone;
@@ -224,11 +391,20 @@ export function LiveLogViewer({
 	}, [onStreamError]);
 
 	useEffect(() => {
+		toastRef.current = toast;
+	}, [toast]);
+
+	useEffect(() => {
+		linesRef.current = lines;
+	}, [lines]);
+
+	useEffect(() => {
 		setLines(initialLogs || []);
 		setStreamEnded(false);
 		setDoneStatus(null);
 		setReconnecting(false);
 		setContainerMissing(false);
+		setFocusedRunIndex(null);
 	}, [wsPath, reconnectKey, manualReconnect]);
 
 	useEffect(() => {
@@ -240,6 +416,7 @@ export function LiveLogViewer({
 		const ws = new WebSocket(buildWsUrl(wsPath));
 		ws.onopen = () => {
 			if (!closedByEffect) {
+				wsConnectedAtMsRef.current = Date.now();
 				setConnected(true);
 				setStreamEnded(false);
 				setReconnecting(false);
@@ -262,12 +439,45 @@ export function LiveLogViewer({
 					type: string;
 					chunk?: LogLineItem;
 					event?: LogLineItem;
-					deployment?: { id: string; status: string };
+					deployment?: StreamDonePayload['deployment'];
 					error?: string;
 				};
 				if (msg.type === 'log' && (msg.chunk || msg.event)) {
 					const item = (msg.chunk || msg.event)!;
-					setLines((prev) => [...prev.slice(-1500), item]);
+					setLines((prev) => {
+						const next = [...prev.slice(-2000), item];
+						linesRef.current = next;
+						return next;
+					});
+
+					// Surface a rich toast with stack inspector for live CRITICAL process crashes / OOM kills
+					if (item.event && (item.event.kind === 'crash' || item.event.kind === 'oom')) {
+						const evTs = parseTimestampMs(item.timestamp);
+						const isLive = Number.isNaN(evTs) || evTs >= wsConnectedAtMsRef.current - 3000;
+						const now = Date.now();
+						if (isLive && now - lastCrashToastAtRef.current >= 6000) {
+							lastCrashToastAtRef.current = now;
+							const recent = linesRef.current.slice(-60);
+							const stderrTail = recent.filter((l) => !l.event && l.stream === 'stderr').slice(-40);
+							const stackSource = stderrTail.length > 0 ? stderrTail : recent.filter((l) => !l.event).slice(-15);
+							const preview = pickErrorPreview(stderrTail) || item.line.replace(/^CRITICAL\s*[·:-]\s*/i, '');
+							const stackText = stackSource
+								.map((l) => stripAnsi(l.line))
+								.join('\n')
+								.trim();
+							toastRef.current({
+								type: 'error',
+								title: item.event.kind === 'oom' ? `${title}: Out of memory (OOM)` : `${title}: Critical process crash`,
+								description: preview,
+								stack: stackText || undefined,
+								duration: 9000,
+								action: {
+									label: 'Inspect Runs',
+									onClick: () => setRunsDrawerOpen(true),
+								},
+							});
+						}
+					}
 				} else if (msg.type === 'done' || msg.type === 'end') {
 					setConnected(false);
 					setStreamEnded(true);
@@ -310,62 +520,99 @@ export function LiveLogViewer({
 		return () => window.clearTimeout(timer);
 	}, [wsPath, streamEnded, connected, containerState, containerMissing]);
 
-	// @xernerx/terminal Spinner 80ms Braille loop while live, reconnecting, or syncing replaced container
-	useEffect(() => {
-		if (!connected && !reconnecting && !containerMissing) return;
-		const timer = window.setInterval(() => {
-			setSpinnerFrame((f) => (f + 1) % SPINNER_FRAMES.length);
-		}, 80);
-		return () => window.clearInterval(timer);
-	}, [connected, reconnecting, containerMissing]);
-
-	const filtered = useMemo(() => {
-		if (!filter.trim()) return lines;
-		const q = filter.toLowerCase();
-		return lines.filter((l) => stripAnsi(l.line).toLowerCase().includes(q));
-	}, [lines, filter]);
-
-	const grouped = useMemo(() => groupLogLines(filtered), [filtered]);
-
-	useEffect(() => {
-		if (follow && containerRef.current) {
-			containerRef.current.scrollTop = containerRef.current.scrollHeight;
-		}
-	}, [grouped, follow, connected, streamEnded]);
-
 	const brandTitle = useMemo(() => title.trim().toUpperCase() || 'XERNERX', [title]);
 	const scopeLabel = useMemo(() => scope.trim().toUpperCase(), [scope]);
 
-	const copySnippet = async (key: string, text: string) => {
-		try {
-			await navigator.clipboard.writeText(stripAnsi(text));
-			setCopiedKey(key);
-			if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
-			copiedTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1400);
-		} catch {
-			// clipboard unavailable
-		}
-	};
+	const processRuns = useMemo(() => segmentProcessRuns(lines), [lines]);
+	const hasRunHistory = processRuns.length > 1;
+	const crashCount = useMemo(() => processRuns.filter((r) => r.status === 'crashed' || r.status === 'oom').length, [processRuns]);
+	const latestRun = processRuns.length > 0 ? processRuns[processRuns.length - 1]! : null;
+	const previousRun = processRuns.length > 1 ? processRuns[processRuns.length - 2]! : null;
 
-	useEffect(() => {
-		return () => {
-			if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
-		};
-	}, []);
-
-	const copyLogs = async () => {
-		const content = filtered.map((l) => `${formatClockTime(l.timestamp)} | ${stripAnsi(l.line)}`).join('\n');
-		try {
-			await navigator.clipboard.writeText(content);
-			setCopied(true);
-			window.setTimeout(() => setCopied(false), 1600);
-		} catch {
-			// clipboard unavailable
+	// Choose which lines appear in the main terminal (Current Run, Focused Past Run, or All Runs)
+	const visibleRawLines = useMemo(() => {
+		if (processRuns.length === 0 || runViewMode === 'all') return lines;
+		if (focusedRunIndex !== null) {
+			const match = processRuns.find((r) => r.index === focusedRunIndex);
+			if (match) return match.lines;
 		}
-	};
+		if (!latestRun) return lines;
+		if (previousRun) {
+			const prevCount = processRuns.length - 1;
+			const archivedNote = `${prevCount} previous run${prevCount === 1 ? '' : 's'} archived in Runs drawer`;
+			const prevExit =
+				previousRun.status === 'oom'
+					? `Run #${previousRun.index} killed by OOM (exit ${previousRun.exitCode ?? 137}) — ${archivedNote}`
+					: previousRun.status === 'crashed'
+						? `Run #${previousRun.index} crashed (exit code ${previousRun.exitCode ?? 1}) — ${archivedNote}`
+						: `Run #${previousRun.index} exited cleanly (exit code ${previousRun.exitCode ?? 0}) — ${archivedNote}`;
+			const transitionLine: LogLineItem = {
+				stream: previousRun.status === 'crashed' || previousRun.status === 'oom' ? 'stderr' : 'system',
+				timestamp: previousRun.endedAt || latestRun.startedAt || new Date().toISOString(),
+				line: prevExit,
+				event: {
+					kind: previousRun.status === 'oom' ? 'oom' : previousRun.status === 'crashed' ? 'crash' : 'exit',
+					exitCode: previousRun.exitCode,
+					oomKilled: previousRun.oomKilled,
+				},
+			};
+			return [transitionLine, ...latestRun.lines];
+		}
+		return latestRun.lines;
+	}, [lines, processRuns, runViewMode, focusedRunIndex, latestRun, previousRun]);
+
+	const terminalLines: TerminalLine[] = useMemo(() => {
+		const out = buildTerminalLines(visibleRawLines, scopeLabel);
+
+		if (out.length > 0 && !connected && focusedRunIndex === null) {
+			if (containerMissing) {
+				out.push({ id: '__status_missing', type: 'system', prefix: 'DOCKER', text: 'Container replaced — syncing new container...' });
+			} else if (reconnecting) {
+				out.push({
+					id: '__status_reconnecting',
+					type: 'system',
+					prefix: 'DOCKER',
+					text: containerState === 'restarting' ? 'Container restarting — waiting for Docker...' : 'Reconnecting log stream...',
+				});
+			} else if (doneStatus) {
+				out.push({
+					id: '__status_done',
+					type: doneStatus === 'failed' ? 'stderr' : doneStatus === 'rolled_back' ? 'warning' : 'success',
+					text:
+						doneStatus === 'failed'
+							? 'Deployment failed'
+							: doneStatus === 'rolled_back'
+								? 'Deployment rolled back — previous process kept running'
+								: 'Deployment finished',
+				});
+			} else if (streamEnded && wsPath) {
+				out.push({
+					id: '__status_ended',
+					type: 'system',
+					prefix: 'DOCKER',
+					text: containerState && containerState !== 'running' ? `Container ${containerState} — process is not running` : 'Stream ended',
+				});
+			}
+		}
+
+		return out;
+	}, [visibleRawLines, scopeLabel, connected, focusedRunIndex, containerMissing, reconnecting, containerState, doneStatus, streamEnded, wsPath]);
+
+	const terminalStatus: TerminalStatus = useMemo(() => {
+		if (focusedRunIndex !== null) {
+			const focused = processRuns.find((r) => r.index === focusedRunIndex);
+			if (focused?.status === 'crashed' || focused?.status === 'oom') return 'error';
+			if (focused?.status === 'exited') return 'success';
+			return 'idle';
+		}
+		if (connected || reconnecting || containerMissing) return 'running';
+		if (doneStatus === 'failed' || doneStatus === 'rolled_back' || latestRun?.status === 'crashed' || latestRun?.status === 'oom') return 'error';
+		if (doneStatus === 'running' || doneStatus === 'succeeded') return 'success';
+		return 'idle';
+	}, [focusedRunIndex, processRuns, connected, reconnecting, containerMissing, doneStatus, latestRun?.status]);
 
 	const downloadLogs = () => {
-		const content = filtered.map((l) => `[${l.timestamp}] [${l.stream}] ${stripAnsi(l.line)}`).join('\n');
+		const content = visibleRawLines.map((l) => `[${l.timestamp}] [${l.stream}] ${stripAnsi(l.line)}`).join('\n');
 		const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
 		const url = URL.createObjectURL(blob);
 		const a = document.createElement('a');
@@ -375,332 +622,137 @@ export function LiveLogViewer({
 		URL.revokeObjectURL(url);
 	};
 
+	const resolvedEmptyMessage = containerMissing
+		? 'Container updated — syncing new stream...'
+		: emptyText || (streamEnded ? 'No log output emitted.' : 'Waiting for log output...');
+
+	const activeSubtitle = focusedRunIndex !== null ? `Run #${focusedRunIndex} (archived)` : subtitle;
+
 	return (
-		<div className="flex min-h-[260px] flex-1 flex-col rounded-2xl border border-[#e879f9]/20 bg-[#09090f] shadow-[0_12px_36px_rgba(9,9,15,0.22)] overflow-hidden">
-			{/* @xernerx/terminal header chrome */}
-			<div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-white/10 bg-white/[0.025]">
-				<div className="flex flex-wrap items-center gap-2.5 min-w-0 font-mono text-xs">
-					{connected ? (
-						<span className="text-[#22d3ee] font-bold w-3 text-center select-none">{SPINNER_FRAMES[spinnerFrame]}</span>
-					) : (
-						<span className={`h-2 w-2 rounded-full shrink-0 ${streamEnded && lines.length > 0 ? 'bg-emerald-400/75' : 'bg-zinc-600'}`} />
-					)}
-					{headerSlot ? (
-						headerSlot
-					) : (
-						<>
-							<span className="font-bold text-[#e879f9] tracking-wide truncate">{brandTitle}</span>
-							{scopeLabel && (
-								<>
-									<span className="text-zinc-600 select-none">|</span>
-									<span className="text-[#22d3ee] font-semibold shrink-0">{scopeLabel}</span>
-								</>
-							)}
-						</>
-					)}
-					{subtitle && (
-						<>
-							<span className="text-zinc-600 select-none hidden sm:inline">|</span>
-							<span className="text-zinc-400 truncate hidden sm:inline">{subtitle}</span>
-						</>
-					)}
-					<span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-400 shrink-0">{filtered.length} lines</span>
-				</div>
-
-				<div className="flex items-center gap-1.5">
-					<div className="relative">
-						<Search className="h-3.5 w-3.5 text-zinc-500 absolute left-2 top-1/2 -translate-y-1/2" />
-						<input
-							value={filter}
-							onChange={(e) => setFilter(e.target.value)}
-							placeholder="Filter logs..."
-							className="pl-7 pr-2 py-1 text-xs font-mono rounded-lg bg-white/5 border border-white/10 text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:border-[#e879f9]/60 w-32 sm:w-44"
-						/>
-					</div>
-					<button
-						type="button"
-						onClick={() => setShowPrefix((v) => !v)}
-						title="Toggle @xernerx/terminal prefix"
-						className={`cursor-pointer p-1.5 rounded-lg border text-xs transition ${
-							showPrefix ? 'border-[#e879f9]/45 bg-[#e879f9]/15 text-[#f0abfc]' : 'border-white/10 text-zinc-400 hover:text-zinc-200'
-						}`}
-					>
-						<Tag className="h-3.5 w-3.5" />
-					</button>
-					<button
-						type="button"
-						onClick={() => setShowTimestamps((v) => !v)}
-						title="Toggle timestamps"
-						className={`cursor-pointer p-1.5 rounded-lg border text-xs transition ${
-							showTimestamps ? 'border-[#22d3ee]/45 bg-[#22d3ee]/15 text-[#67e8f9]' : 'border-white/10 text-zinc-400 hover:text-zinc-200'
-						}`}
-					>
-						<Clock className="h-3.5 w-3.5" />
-					</button>
-					<button
-						type="button"
-						onClick={() => setFollow((v) => !v)}
-						title={follow ? 'Pause auto-scroll' : 'Follow logs'}
-						className={`cursor-pointer p-1.5 rounded-lg border text-xs transition ${
-							follow ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' : 'border-white/10 text-zinc-400 hover:text-zinc-200'
-						}`}
-					>
-						{follow ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-					</button>
-					{wsPath && (
-						<button
-							type="button"
-							onClick={() => setManualReconnect((n) => n + 1)}
-							title="Reconnect log stream"
-							className="cursor-pointer p-1.5 rounded-lg border border-white/10 text-zinc-400 hover:text-zinc-200 transition"
-						>
-							<RefreshCw className="h-3.5 w-3.5" />
-						</button>
-					)}
-					<button
-						type="button"
-						onClick={() => void copyLogs()}
-						title="Copy logs"
-						className="cursor-pointer p-1.5 rounded-lg border border-white/10 text-zinc-400 hover:text-zinc-200 transition"
-					>
-						{copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-					</button>
-					<button
-						type="button"
-						onClick={downloadLogs}
-						title="Download logs"
-						className="cursor-pointer p-1.5 rounded-lg border border-white/10 text-zinc-400 hover:text-zinc-200 transition"
-					>
-						<Download className="h-3.5 w-3.5" />
-					</button>
-					<button
-						type="button"
-						onClick={() => setLines([])}
-						title="Clear view"
-						className="cursor-pointer p-1.5 rounded-lg border border-white/10 text-zinc-400 hover:text-rose-300 transition"
-					>
-						<Trash2 className="h-3.5 w-3.5" />
-					</button>
-				</div>
-			</div>
-
-			{/* Terminal viewport — dense lines with continuous same-call vertical indicator rail */}
-			<div ref={containerRef} className="min-h-0 flex-1 font-mono text-[12px] leading-[1.35] px-3 py-2.5 overflow-auto select-text">
-				{grouped.length === 0 ? (
-					<div className="h-full flex flex-col items-center justify-center gap-3 text-zinc-500">
-						{/* Signature @xernerx/terminal rounded magenta box banner */}
-						<div className="rounded-xl border border-[#e879f9]/30 px-6 py-2.5 text-center">
-							<div className="font-bold text-[#e879f9] tracking-widest text-xs">{brandTitle}</div>
-							{scopeLabel && <div className="text-[10px] text-[#22d3ee]/80 mt-0.5">{scopeLabel}</div>}
-						</div>
-						<div className="flex items-center gap-2 text-xs text-zinc-400">
-							{connected || containerMissing ? (
-								<>
-									<span className="text-[#22d3ee] font-bold">{SPINNER_FRAMES[spinnerFrame]}</span>
-									<span>{containerMissing ? 'Container updated — syncing new stream...' : emptyText || 'Waiting for log output...'}</span>
-								</>
-							) : (
-								<>
-									<span className="text-[#60a5fa]">ℹ</span>
-									<span>{emptyText || (streamEnded ? 'No log output emitted.' : 'Waiting for log output...')}</span>
-								</>
-							)}
-						</div>
-					</div>
-				) : (
-					<div className="space-y-0.5">
-						{grouped.map((group) => {
-							const meta = SEVERITY_META[group.severity];
-							const isMultiLine = group.items.length > 1;
-
-							if (group.isNativeTerminal) {
-								const first = group.items[0]!;
-								const rowKey = `${group.id}:0`;
-								const isCopied = copiedKey === rowKey;
-								return (
-									<div key={group.id} className="group/line flex items-start justify-between gap-2 hover:bg-white/[0.03] px-1 rounded">
-										<div className="flex items-baseline gap-2 min-w-0 flex-1">
-											{showTimestamps && <span className="text-zinc-600 shrink-0 select-none text-[11px]">{formatClockTime(first.timestamp)}</span>}
-											<AnsiMessage text={first.line} fallbackClass={meta.fallbackTextClass} />
-										</div>
-										<button
-											type="button"
-											onClick={() => void copySnippet(rowKey, first.line)}
-											title="Copy line"
-											aria-label="Copy line"
-											className={`shrink-0 select-none cursor-pointer rounded p-0.5 transition ${
-												isCopied
-													? 'opacity-100 text-emerald-400'
-													: 'opacity-0 group-hover/line:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:bg-white/10 hover:text-zinc-200'
-											}`}
-										>
-											{isCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-										</button>
-									</div>
-								);
-							}
-
-							const blockKey = `${group.id}:block`;
-							const isBlockCopied = copiedKey === blockKey;
-							const singleKey = `${group.id}:0`;
-							const isSingleCopied = copiedKey === singleKey;
-
-							return (
-								<div
-									key={group.id}
-									className={`group/block flex items-stretch gap-1.5 px-1 rounded ${isMultiLine ? 'my-1' : 'group/line hover:bg-white/[0.03]'}`}
-								>
-									{/* Left: @xernerx/terminal symbol + prefix (shown once per call) */}
-									<div className="shrink-0 select-none whitespace-nowrap flex flex-col items-start">
-										<div className="flex items-start gap-1.5">
-											<span className={`${meta.symbolClass} w-3.5 text-center`}>{meta.symbol}</span>
-											{showPrefix && (
-												<span>
-													<span className="font-bold text-[#e879f9]">{brandTitle}</span>
-													{scopeLabel && (
-														<>
-															<span className="text-zinc-600"> | </span>
-															<span className="text-[#22d3ee]">{scopeLabel}</span>
-														</>
-													)}
-													{showTimestamps && (
-														<>
-															<span className="text-zinc-600"> | </span>
-															<span className="text-zinc-500">{formatClockTime(group.timestamp)}</span>
-														</>
-													)}
-												</span>
-											)}
-											{!showPrefix && showTimestamps && <span className="text-zinc-500">{formatClockTime(group.timestamp)}</span>}
-										</div>
-										{isMultiLine && (
-											<button
-												type="button"
-												onClick={() => void copySnippet(blockKey, group.items.map((it) => stripAnsi(it.line)).join('\n'))}
-												title={`Copy all ${group.items.length} lines in block`}
-												aria-label={`Copy all ${group.items.length} lines in block`}
-												className={`mt-1 ml-5 inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition ${
-													isBlockCopied
-														? 'opacity-100 bg-emerald-500/15 text-emerald-400'
-														: 'opacity-0 group-hover/block:opacity-100 focus-visible:opacity-100 bg-white/[0.05] text-zinc-400 hover:bg-white/10 hover:text-zinc-200'
-												}`}
-											>
-												{isBlockCopied ? <Check className="h-2.5 w-2.5" /> : <Copy className="h-2.5 w-2.5" />}
-												<span>{isBlockCopied ? 'Copied' : `Copy ${group.items.length} lines`}</span>
-											</button>
-										)}
-									</div>
-
-									{/* Right: separator pipe for single-line, or continuous colored vertical rail for same-call multi-line output */}
-									{isMultiLine ? (
-										<div className={`flex-1 min-w-0 border-l-2 ${meta.railClass} pl-2.5 ml-0.5 space-y-0`}>
-											{group.items.map((item, idx) => {
-												const empty = stripAnsi(item.line).trim() === '';
-												if (empty) {
-													return <div key={`${item.timestamp}-${idx}`} className="h-2" />;
-												}
-												const lineSev = classifyLogSeverity(item.line, item.stream);
-												const lineFallback =
-													lineSev === 'error' || group.severity === 'error'
-														? meta.fallbackTextClass
-														: SEVERITY_META[lineSev].fallbackTextClass;
-												const lineKey = `${group.id}:${idx}`;
-												const isLineCopied = copiedKey === lineKey;
-												return (
-													<div
-														key={`${item.timestamp}-${idx}`}
-														className="group/line flex items-start justify-between gap-2 hover:bg-white/[0.04] rounded px-1 -mx-1"
-													>
-														<div className="min-w-0 flex-1">
-															<AnsiMessage text={item.line} fallbackClass={lineFallback} />
-														</div>
-														<button
-															type="button"
-															onClick={() => void copySnippet(lineKey, item.line)}
-															title="Copy line"
-															aria-label="Copy line"
-															className={`shrink-0 select-none cursor-pointer rounded p-0.5 transition ${
-																isLineCopied
-																	? 'opacity-100 text-emerald-400'
-																	: 'opacity-0 group-hover/line:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:bg-white/10 hover:text-zinc-200'
-															}`}
-														>
-															{isLineCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-														</button>
-													</div>
-												);
-											})}
-										</div>
-									) : (
-										<div className="flex-1 min-w-0 flex items-start justify-between gap-2">
-											<div className="flex-1 min-w-0 flex items-baseline gap-1.5">
-												{(showPrefix || showTimestamps) && <span className="text-zinc-600 select-none shrink-0">|</span>}
-												<AnsiMessage text={group.items[0]!.line} fallbackClass={meta.fallbackTextClass} />
-											</div>
-											<button
-												type="button"
-												onClick={() => void copySnippet(singleKey, group.items[0]!.line)}
-												title="Copy line"
-												aria-label="Copy line"
-												className={`shrink-0 select-none cursor-pointer rounded p-0.5 transition ${
-													isSingleCopied
-														? 'opacity-100 text-emerald-400'
-														: 'opacity-0 group-hover/line:opacity-100 focus-visible:opacity-100 text-zinc-500 hover:bg-white/10 hover:text-zinc-200'
-												}`}
-											>
-												{isSingleCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-											</button>
-										</div>
-									)}
-								</div>
-							);
-						})}
-
-						{/* Stream-end / reconnecting status only when not actively streaming */}
-						{!connected && (containerMissing || reconnecting || (streamEnded && wsPath)) && (
-							<div className="pt-2 px-1 flex items-center gap-2 text-[11px] select-none">
-								{containerMissing ? (
-									<>
-										<span className="text-[#22d3ee] font-bold w-3.5 text-center">{SPINNER_FRAMES[spinnerFrame]}</span>
-										<span className="text-zinc-400">Container replaced — syncing new container...</span>
-									</>
-								) : reconnecting ? (
-									<>
-										<span className="text-[#22d3ee] font-bold w-3.5 text-center">{SPINNER_FRAMES[spinnerFrame]}</span>
-										<span className="text-zinc-400">
-											{containerState === 'restarting' ? 'Container restarting — reconnecting...' : 'Reconnecting log stream...'}
-										</span>
-									</>
-								) : doneStatus ? (
-									<>
-										<span className={`w-3.5 text-center ${doneStatus === 'failed' ? 'text-[#f87171]' : 'text-[#4ade80]'}`}>
-											{doneStatus === 'failed' ? '✖' : '✔'}
-										</span>
-										<span className="text-zinc-500">{doneStatus === 'failed' ? 'Deployment failed' : 'Deployment finished'}</span>
-									</>
-								) : containerState && containerState !== 'running' ? (
-									<>
-										<span className="text-zinc-500 w-3.5 text-center">ℹ</span>
-										<span className="text-zinc-500">Container {containerState} — process is not running</span>
-									</>
-								) : (
-									<>
-										<span className="text-zinc-500 w-3.5 text-center">ℹ</span>
-										<span className="text-zinc-500">Stream ended</span>
-										<button
-											type="button"
-											onClick={() => setManualReconnect((n) => n + 1)}
-											className="cursor-pointer text-[#22d3ee]/80 hover:text-[#22d3ee] underline underline-offset-2"
-										>
-											reconnect
-										</button>
-									</>
-								)}
-							</div>
+		<>
+			<Terminal
+				fill
+				ansi
+				copyLine
+				searchable
+				showTimestamps
+				copyable
+				clearable
+				autoScroll
+				onClear={() => {
+					setLines([]);
+					setFocusedRunIndex(null);
+				}}
+				title={headerSlot ? undefined : `${brandTitle}${scopeLabel ? ` | ${scopeLabel}` : ''}`}
+				cwd={activeSubtitle}
+				headerSlot={headerSlot}
+				headerActions={
+					<div className="flex items-center gap-1.5">
+						{focusedRunIndex !== null && (
+							<Button size="xs" variant="primary" shape="pill" onClick={() => setFocusedRunIndex(null)}>
+								Back to Live
+							</Button>
 						)}
+						{processRuns.length > 0 && (
+							<Button
+								size="xs"
+								variant={crashCount > 0 ? 'danger' : 'secondary'}
+								shape="pill"
+								onClick={() => setRunsDrawerOpen(true)}
+								title="Inspect previous process runs, crashes, and Docker restarts"
+							>
+								<History className="h-3 w-3" />
+								<span>
+									Runs ({processRuns.length}
+									{crashCount > 0 ? ` · ${crashCount} crash${crashCount === 1 ? '' : 'es'}` : ''})
+								</span>
+							</Button>
+						)}
+						{wsPath && (
+							<Button size="icon-xs" variant="secondary" ghost title="Reconnect log stream" onClick={() => setManualReconnect((n) => n + 1)}>
+								<RefreshCw className="h-3.5 w-3.5" />
+							</Button>
+						)}
+						<Button size="icon-xs" variant="secondary" ghost title="Download .log" onClick={downloadLogs}>
+							<Download className="h-3.5 w-3.5" />
+						</Button>
 					</div>
-				)}
-			</div>
-		</div>
+				}
+				status={terminalStatus}
+				lines={terminalLines}
+				emptyMessage={resolvedEmptyMessage}
+				ariaLabel={`${title} ${scope} logs`}
+				className="min-h-[260px]"
+			/>
+
+			<Drawer
+				open={runsDrawerOpen}
+				onOpenChange={setRunsDrawerOpen}
+				side="right"
+				size="lg"
+				title="Process Runs & Restarts"
+				description="Each container start, clean exit, crash, and Docker restart is separated automatically."
+				icon={<History className="h-4 w-4 text-(--accent)" />}
+				badge={
+					<Badge variant={crashCount > 0 ? 'danger' : 'accent'} size="sm">
+						{processRuns.length} run{processRuns.length === 1 ? '' : 's'}
+						{crashCount > 0 ? ` · ${crashCount} critical` : ''}
+					</Badge>
+				}
+			>
+				<div className="space-y-4">
+					{hasRunHistory && (
+						<div className="space-y-1.5">
+							<div className="text-[11px] font-semibold uppercase tracking-wider text-(--text-muted)">Main Terminal View</div>
+							<Tabs
+								variant="primary"
+								size="sm"
+								fullWidth
+								activeTab={runViewMode}
+								onChange={(id) => {
+									setRunViewMode(id as 'current' | 'all');
+									setFocusedRunIndex(null);
+								}}
+								tabs={[
+									{ id: 'current', label: 'Current Run Only', icon: <RotateCw className="h-3.5 w-3.5" /> },
+									{ id: 'all', label: 'All Runs Combined', icon: <Layers className="h-3.5 w-3.5" /> },
+								]}
+							/>
+						</div>
+					)}
+
+					{processRuns.length === 0 ? (
+						<EmptyState
+							ghost
+							size="sm"
+							icon={<History className="h-6 w-6" />}
+							title="No restarts recorded"
+							description="Container exit, crash, and Docker restart events will appear here automatically."
+						/>
+					) : (
+						<div className="space-y-3">
+							{[...processRuns].reverse().map((run, revIdx) => {
+								const isLatest = revIdx === 0;
+								const isCritical = run.status === 'crashed' || run.status === 'oom';
+								return (
+									<RunDrawerCard
+										key={run.index}
+										run={run}
+										isLatest={isLatest}
+										defaultOpen={revIdx === 1 && isCritical}
+										scopeLabel={scopeLabel}
+										onFocusInTerminal={() => {
+											setRunViewMode('current');
+											setFocusedRunIndex(isLatest ? null : run.index);
+											setRunsDrawerOpen(false);
+										}}
+									/>
+								);
+							})}
+						</div>
+					)}
+				</div>
+			</Drawer>
+		</>
 	);
 }

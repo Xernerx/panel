@@ -3,7 +3,7 @@
 import React from 'react';
 import { ArrowRight, Plus, Trash2 } from 'lucide-react';
 import type { ProjectPortMapping } from '@xernerx/panel-shared';
-import { Button, Input, Selector } from '@xernerx/react-ui';
+import { Button, Card, Input, Selector } from '@xernerx/react-ui';
 
 export function PortMappingEditor({ value, onChange }: { value: ProjectPortMapping[]; onChange: (next: ProjectPortMapping[]) => void }) {
 	const duplicateKeys = new Set<string>();
@@ -28,19 +28,17 @@ export function PortMappingEditor({ value, onChange }: { value: ProjectPortMappi
 	};
 
 	return (
-		<div className="rounded-2xl border border-(--border)/12 bg-(--background)/40 p-4 space-y-3">
-			<div className="flex items-start justify-between gap-3">
-				<div className="min-w-0">
-					<div className="text-xs font-bold text-(--text)">Port Mappings</div>
-					<div className="text-[11px] text-(--text-muted) mt-0.5 leading-relaxed">
-						Optional host ports — Cloudflare Tunnel routes directly to container ports without exposing host ports.
-					</div>
-				</div>
-				<Button type="button" size="sm" variant="secondary" onClick={addRow} className="shrink-0 whitespace-nowrap rounded-full">
+		<Card
+			variant="recessed"
+			size="sm"
+			title="Port Mappings"
+			description="Optional host ports — Cloudflare Tunnel routes directly to container ports without exposing host ports."
+			headerActions={
+				<Button type="button" size="sm" variant="secondary" shape="pill" onClick={addRow} className="shrink-0 whitespace-nowrap">
 					<Plus className="h-3.5 w-3.5" /> Add Port
 				</Button>
-			</div>
-
+			}
+		>
 			{value.length > 0 && (
 				<div className="space-y-2 border-t border-(--border)/10 pt-3">
 					<div className="hidden sm:grid sm:grid-cols-[1fr_auto_1fr_92px_32px] gap-2 px-1 text-[10px] font-semibold uppercase tracking-wider text-(--text-muted)">
@@ -58,6 +56,7 @@ export function PortMappingEditor({ value, onChange }: { value: ProjectPortMappi
 							<div key={idx} className="space-y-1">
 								<div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr_92px_32px] items-center gap-2">
 									<Input
+										size="sm"
 										type="text"
 										inputMode="numeric"
 										value={row.hostPort ? String(row.hostPort) : ''}
@@ -67,11 +66,12 @@ export function PortMappingEditor({ value, onChange }: { value: ProjectPortMappi
 										}}
 										placeholder="8080"
 										aria-label="Host port"
-										aria-invalid={invalidHost || isDup}
-										className={`h-9 font-mono text-xs ${invalidHost || isDup ? 'border-[var(--accent-red)]/60' : ''}`}
+										error={invalidHost || isDup}
+										className="font-mono text-xs"
 									/>
 									<ArrowRight className="hidden sm:block h-3.5 w-3.5 text-(--text-muted)/60 shrink-0" aria-hidden="true" />
 									<Input
+										size="sm"
 										type="text"
 										inputMode="numeric"
 										value={row.containerPort ? String(row.containerPort) : ''}
@@ -81,8 +81,8 @@ export function PortMappingEditor({ value, onChange }: { value: ProjectPortMappi
 										}}
 										placeholder="8080"
 										aria-label="Container port"
-										aria-invalid={invalidContainer}
-										className={`h-9 font-mono text-xs ${invalidContainer ? 'border-[var(--accent-red)]/60' : ''}`}
+										error={invalidContainer}
+										className="font-mono text-xs"
 									/>
 									<Selector
 										size="sm"
@@ -92,17 +92,11 @@ export function PortMappingEditor({ value, onChange }: { value: ProjectPortMappi
 											{ value: 'tcp', label: 'TCP' },
 											{ value: 'udp', label: 'UDP' },
 										]}
-										toggleClassName="h-9 font-mono"
+										toggleClassName="font-mono"
 									/>
-									<button
-										type="button"
-										onClick={() => removeRow(idx)}
-										title="Remove port"
-										aria-label="Remove port"
-										className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-(--text-muted) transition hover:bg-[var(--accent-red)]/10 hover:text-[var(--accent-red)]"
-									>
+									<Button type="button" size="icon-xs" variant="danger" ghost shape="pill" onClick={() => removeRow(idx)} title="Remove port" aria-label="Remove port">
 										<Trash2 className="h-3.5 w-3.5" />
-									</button>
+									</Button>
 								</div>
 								{isDup && (
 									<div role="alert" className="px-1 text-[11px] text-[var(--accent-red)]">
@@ -114,6 +108,6 @@ export function PortMappingEditor({ value, onChange }: { value: ProjectPortMappi
 					})}
 				</div>
 			)}
-		</div>
+		</Card>
 	);
 }

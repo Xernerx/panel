@@ -2,13 +2,11 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-	AlertTriangle,
 	ArrowLeft,
 	Box,
 	ChevronRight,
 	Code2,
 	Copy,
-	Cpu,
 	Database,
 	ExternalLink,
 	Eye,
@@ -19,11 +17,9 @@ import {
 	FolderOpen,
 	FolderPlus,
 	GitBranch,
-	GitCommitHorizontal,
 	Globe,
 	Info,
 	KeyRound,
-	LayoutTemplate,
 	Link2,
 	Loader2,
 	Lock,
@@ -48,15 +44,31 @@ import {
 	type ContainerSummary,
 	type DeploymentRecord,
 	type DetectedRuntimeInfo,
-	type PackageManager,
 	type PanelProject,
 	type PanelUser,
 	type ProjectPortMapping,
 	type ProjectService,
 	type ProjectVolumeMount,
-	type RuntimeEngine,
 	type ServicePreset,
 } from '@xernerx/panel-shared';
+import { useDirtyTracker, useRefresh, useSafeToast, useUniversalRefresh } from '@xernerx/react-providers';
+import {
+	Badge,
+	Button,
+	Card,
+	Heading,
+	Input,
+	Selector,
+	Table,
+	TableBody,
+	TableCell,
+	TableHead,
+	TableHeader,
+	TableRow,
+	TableRowHeader,
+	Toggle,
+} from '@xernerx/react-ui';
+import { Alert, EmptyState, ErrorState, LoadingState, Modal, PreventLossConfirmation, Tabs } from '@xernerx/react-components';
 import { EnvEditor } from '../components/EnvEditor';
 import { FileBrowser } from '../components/FileBrowser';
 import { LiveLogViewer } from '../components/LiveLogViewer';
@@ -71,39 +83,57 @@ import {
 } from '../components/ServiceSourceTab';
 import { VolumeMountEditor } from '../components/VolumeMountEditor';
 import { useDialog } from '../components/suite/DialogProvider';
-import { useOptionalToast } from '@xernerx/react-providers';
-import { Badge, Button, Input, Modal, PreventLossConfirmation, Selector, Toggle } from '@xernerx/react-ui';
 import { apiFetch } from '../lib/api';
 import { postMessageToPulseParent } from '../lib/embed';
+import { formatPanelRoute, usePanelRoute, type ServiceDetailTab } from '../lib/router';
 
 function StatusDot({ status, showLabel = false }: { status?: string; showLabel?: boolean }) {
 	const isBusy = status === 'building' || status === 'cloning' || status === 'deploying' || status === 'queued' || status === 'restarting';
+	const isRolledBack = status === 'rolled_back';
+	const isSucceeded = status === 'succeeded';
 	const dotColor =
 		status === 'running'
 			? 'bg-[#22c55e] shadow-[0_0_8px_rgba(34,197,94,0.6)]'
-			: status === 'failed'
-				? 'bg-[var(--accent-red)]'
-				: isBusy
-					? 'bg-[var(--accent-orange)] animate-pulse'
-					: 'bg-(--text-muted)/40';
+			: isSucceeded
+				? 'bg-[#22c55e]/55'
+				: status === 'failed'
+					? 'bg-[var(--accent-red)]'
+					: isRolledBack
+						? 'bg-[var(--accent-orange)]'
+						: isBusy
+							? 'bg-[var(--accent-orange)] animate-pulse'
+							: 'bg-(--text-muted)/40';
 
 	if (!showLabel) {
-		return <span title={status || 'idle'} className={`h-2.5 w-2.5 shrink-0 rounded-full ${dotColor}`} />;
+		return <span title={status === 'rolled_back' ? 'rolled back' : status || 'idle'} className={`h-2.5 w-2.5 shrink-0 rounded-full ${dotColor}`} />;
 	}
 
 	const label =
 		status === 'running'
 			? 'Running'
-			: status === 'failed'
-				? 'Failed'
-				: status === 'stopped'
-					? 'Stopped'
-					: status === 'restarting'
-						? 'Restarting'
-						: isBusy
-							? status
-							: 'Idle';
-	const textColor = status === 'running' ? 'text-[#22c55e]' : status === 'failed' ? 'text-[var(--accent-red)]' : isBusy ? 'text-[var(--accent-orange)]' : 'text-(--text-muted)';
+			: isSucceeded
+				? 'Succeeded'
+				: status === 'failed'
+					? 'Failed'
+					: isRolledBack
+						? 'Rolled Back'
+						: status === 'stopped'
+							? 'Stopped'
+							: status === 'restarting'
+								? 'Restarting'
+								: isBusy
+									? status
+									: 'Idle';
+	const textColor =
+		status === 'running'
+			? 'text-[#22c55e]'
+			: isSucceeded
+				? 'text-(--text-muted)'
+				: status === 'failed'
+					? 'text-[var(--accent-red)]'
+					: isRolledBack || isBusy
+						? 'text-[var(--accent-orange)]'
+						: 'text-(--text-muted)';
 
 	return (
 		<span className={`inline-flex items-center gap-1.5 text-xs font-medium ${textColor}`}>
@@ -337,6 +367,7 @@ export interface SelectedServiceContext {
 }
 
 export function ProjectsSection({
+	enabled = true,
 	canOpenServerSettings,
 	onOpenServerSettings,
 	hasDefaultGitToken = false,
@@ -344,6 +375,7 @@ export function ProjectsSection({
 	onSelectedChange,
 	onSelectedServiceChange,
 }: {
+	enabled?: boolean;
 	canOpenServerSettings?: boolean;
 	onOpenServerSettings?: () => void;
 	hasDefaultGitToken?: boolean;
@@ -352,14 +384,72 @@ export function ProjectsSection({
 	onSelectedServiceChange?: (selected: SelectedServiceContext | null) => void;
 }) {
 	const dialog = useDialog();
-	const { remind } = useOptionalToast();
+	const { toast } = useSafeToast();
+	const { trackRefresh } = useRefresh();
+	const [route, navigate] = usePanelRoute();
 	const [projects, setProjects] = useState<PanelProject[]>([]);
 	const [services, setServices] = useState<ProjectService[]>([]);
 	const [loading, setLoading] = useState(true);
+	const [refreshing, setRefreshing] = useState(false);
+	const [loadError, setLoadError] = useState<string | null>(null);
+	const hasLoadedOnceRef = useRef(false);
 
-	// Sub-views (only when drilling into a Service or Project Files)
-	const [selectedServiceId, setSelectedServiceId] = useState<string | null>(null);
-	const [filesProjectId, setFilesProjectId] = useState<string | null>(null);
+	// Route-derived selection (each service & project files view has its own URL)
+	const selectedServiceProject = useMemo(() => {
+		if (route.kind !== 'service') return null;
+		const slugLower = route.projectSlug.toLowerCase();
+		return projects.find((p) => p.slug.toLowerCase() === slugLower || p.id === route.projectSlug) || null;
+	}, [route, projects]);
+
+	const selectedService = useMemo(() => {
+		if (route.kind !== 'service' || !selectedServiceProject) return null;
+		const slugLower = route.serviceSlug.toLowerCase();
+		return (
+			services.find((s) => s.projectId === selectedServiceProject.id && (s.slug.toLowerCase() === slugLower || s.id === route.serviceSlug)) || null
+		);
+	}, [route, selectedServiceProject, services]);
+
+	const filesProject = useMemo(() => {
+		if (route.kind !== 'project-files') return null;
+		const slugLower = route.projectSlug.toLowerCase();
+		return projects.find((p) => p.slug.toLowerCase() === slugLower || p.id === route.projectSlug) || null;
+	}, [route, projects]);
+
+	const selectedServiceId = selectedService?.id ?? null;
+	const filesProjectId = filesProject?.id ?? null;
+	const detailTab: ServiceDetailTab = route.kind === 'service' ? route.tab : 'overview';
+
+	const setDetailTab = useCallback(
+		(nextTab: ServiceDetailTab) => {
+			if (route.kind === 'service') {
+				navigate({ ...route, tab: nextTab });
+			} else if (selectedService && selectedServiceProject) {
+				navigate({ kind: 'service', projectSlug: selectedServiceProject.slug, serviceSlug: selectedService.slug, tab: nextTab });
+			}
+		},
+		[route, navigate, selectedService, selectedServiceProject]
+	);
+
+	const openService = useCallback(
+		(project: PanelProject, service: ProjectService, tab: ServiceDetailTab = 'overview', replace = false) => {
+			navigate({ kind: 'service', projectSlug: project.slug, serviceSlug: service.slug, tab }, { replace });
+		},
+		[navigate]
+	);
+
+	const openProjectFiles = useCallback(
+		(project: PanelProject) => {
+			navigate({ kind: 'project-files', projectSlug: project.slug });
+		},
+		[navigate]
+	);
+
+	const goToProjects = useCallback(
+		(replace = false) => {
+			navigate({ kind: 'projects' }, { replace });
+		},
+		[navigate]
+	);
 
 	// Create Project modal
 	const [showCreateProject, setShowCreateProject] = useState(false);
@@ -408,33 +498,19 @@ export function ProjectsSection({
 	const [modalManualBranch, setModalManualBranch] = useState(false);
 
 	// Service Detail state
-	const [detailTab, setDetailTab] = useState<'overview' | 'source' | 'deployments' | 'env' | 'domains' | 'files' | 'settings'>('overview');
 	const [overviewLogTab, setOverviewLogTab] = useState<'process' | 'deployment'>('process');
 	const [logReconnectKey, setLogReconnectKey] = useState(0);
 	const [deployments, setDeployments] = useState<DeploymentRecord[]>([]);
 	const [serviceContainers, setServiceContainers] = useState<ContainerSummary[]>([]);
 	const [detectedRuntime, setDetectedRuntime] = useState<DetectedRuntimeInfo | null>(null);
+	const [loadingDetail, setLoadingDetail] = useState(false);
+	const [detailError, setDetailError] = useState<string | null>(null);
 	const [activeDeployId, setActiveDeployId] = useState<string | null>(null);
 	const watchingLiveDeployIdRef = useRef<string | null>(null);
 	const latestSeenDeployIdRef = useRef<string | null>(null);
 
 	// Editable Service Settings draft state
 	const [editSvcName, setEditSvcName] = useState('');
-	const [editSvcImage, setEditSvcImage] = useState('');
-	const [editSvcCommand, setEditSvcCommand] = useState('');
-	const [editSvcRepoUrl, setEditSvcRepoUrl] = useState('');
-	const [editSvcBranch, setEditSvcBranch] = useState('main');
-	const [editSvcRootDir, setEditSvcRootDir] = useState('.');
-	const [editSvcBuildMode, setEditSvcBuildMode] = useState<'auto' | 'compose' | 'dockerfile'>('auto');
-	const [editSvcRuntimeEngine, setEditSvcRuntimeEngine] = useState<RuntimeEngine>('auto');
-	const [editSvcRuntimeVersion, setEditSvcRuntimeVersion] = useState('');
-	const [editSvcPackageManager, setEditSvcPackageManager] = useState<PackageManager>('auto');
-	const [editSvcInstallCommand, setEditSvcInstallCommand] = useState('');
-	const [editSvcBuildCommand, setEditSvcBuildCommand] = useState('');
-	const [editSvcStartCommand, setEditSvcStartCommand] = useState('');
-	const [editSvcGitToken, setEditSvcGitToken] = useState('');
-	const [editSvcInlineDockerfile, setEditSvcInlineDockerfile] = useState('');
-	const [editSvcInlineCompose, setEditSvcInlineCompose] = useState('');
 	const [editSvcPorts, setEditSvcPorts] = useState<ProjectPortMapping[]>([]);
 	const [editSvcVolumes, setEditSvcVolumes] = useState<ProjectVolumeMount[]>([]);
 	const [editSvcRestartPolicy, setEditSvcRestartPolicy] = useState<'no' | 'always' | 'unless-stopped' | 'on-failure'>('unless-stopped');
@@ -447,19 +523,33 @@ export function ProjectsSection({
 	};
 
 	const loadAll = async () => {
+		if (hasLoadedOnceRef.current) {
+			setRefreshing(true);
+		} else {
+			setLoading(true);
+		}
+		setLoadError(null);
 		try {
 			const res = await apiFetch<{ projects: PanelProject[]; services?: ProjectService[]; sharedPulseUsernames?: string[] }>('/api/v1/projects');
 			setProjects(res.projects);
 			setServices(res.services ?? []);
+			hasLoadedOnceRef.current = true;
 			notifyParentShares(res.sharedPulseUsernames);
 		} catch (err) {
-			notify('err', err instanceof Error ? err.message : 'Failed to load projects');
+			const msg = err instanceof Error ? err.message : 'Failed to load projects';
+			setLoadError(msg);
+			notify('err', msg);
 		} finally {
 			setLoading(false);
+			setRefreshing(false);
 		}
 	};
 
 	const loadServiceDetail = async (serviceId: string, options?: { pickDefaultTab?: boolean; silent?: boolean }) => {
+		if (!options?.silent) {
+			setLoadingDetail(true);
+			setDetailError(null);
+		}
 		try {
 			const res = await apiFetch<{
 				service: ProjectService;
@@ -472,6 +562,7 @@ export function ProjectsSection({
 			setDeployments(res.deployments);
 			setServiceContainers(res.containers);
 			setDetectedRuntime(res.detectedRuntime ?? null);
+			setDetailError(null);
 
 			const latest = res.deployments[0];
 			const isDeploying =
@@ -482,7 +573,6 @@ export function ProjectsSection({
 			}
 
 			if (options?.pickDefaultTab) {
-				setDetailTab('overview');
 				if (isDeploying && latest) {
 					watchingLiveDeployIdRef.current = latest.id;
 					setActiveDeployId(latest.id);
@@ -500,7 +590,6 @@ export function ProjectsSection({
 					setOverviewLogTab('process');
 				}
 			} else if (latest && prevLatestId && latest.id !== prevLatestId) {
-				// Another tab, webhook, or user triggered a new deployment
 				setActiveDeployId(latest.id);
 				if (isDeploying) {
 					watchingLiveDeployIdRef.current = latest.id;
@@ -512,25 +601,48 @@ export function ProjectsSection({
 			return res;
 		} catch (err) {
 			if (!options?.silent) {
-				notify('err', err instanceof Error ? err.message : 'Failed to load service detail');
+				const msg = err instanceof Error ? err.message : 'Failed to load service detail';
+				setDetailError(msg);
+				notify('err', msg);
 			}
 			return null;
+		} finally {
+			if (!options?.silent) {
+				setLoadingDetail(false);
+			}
 		}
 	};
 
 	useEffect(() => {
+		if (!enabled) return;
 		void loadAll();
-	}, []);
+	}, [enabled]);
+
+	const refreshCurrentViewRef = useRef<() => Promise<void>>(async () => {});
+	refreshCurrentViewRef.current = async () => {
+		await loadAll();
+		if (selectedServiceId) {
+			await trackRefresh(() => loadServiceDetail(selectedServiceId, { silent: true }), 'panel:service-detail');
+		}
+	};
+	useUniversalRefresh(() => refreshCurrentViewRef.current(), enabled);
 
 	useEffect(() => {
 		onSelectedChange?.(Boolean(selectedServiceId || filesProjectId));
 		if (selectedServiceId) {
 			setActiveDeployId(null);
 			latestSeenDeployIdRef.current = null;
-			setDetailTab('overview');
 			void loadServiceDetail(selectedServiceId, { pickDefaultTab: true });
 		}
 	}, [selectedServiceId, filesProjectId]);
+
+	useEffect(() => {
+		if (selectedService && selectedServiceProject) {
+			document.title = `${selectedService.name} · ${selectedServiceProject.name} — Xernerx Panel`;
+		} else if (filesProject) {
+			document.title = `${filesProject.name} Files — Xernerx Panel`;
+		}
+	}, [selectedService?.name, selectedServiceProject?.name, filesProject?.name]);
 
 	// Keep service status, containers, and deployments live across tabs/windows
 	useEffect(() => {
@@ -565,10 +677,6 @@ export function ProjectsSection({
 		};
 	}, [selectedServiceId, filesProjectId]);
 
-	const selectedService = services.find((s) => s.id === selectedServiceId) || null;
-	const selectedServiceProject = selectedService ? projects.find((p) => p.id === selectedService.projectId) || null : null;
-	const filesProject = filesProjectId ? projects.find((p) => p.id === filesProjectId) || null : null;
-
 	useEffect(() => {
 		if (!onSelectedServiceChange) return;
 		if (selectedService && selectedServiceProject) {
@@ -585,21 +693,6 @@ export function ProjectsSection({
 	const resetServiceSettingsDraft = useCallback(() => {
 		if (!selectedService) return;
 		setEditSvcName(selectedService.name);
-		setEditSvcImage(selectedService.image || '');
-		setEditSvcCommand((selectedService.command || []).join(' '));
-		setEditSvcRepoUrl(selectedService.repoUrl || '');
-		setEditSvcBranch(selectedService.branch || 'main');
-		setEditSvcRootDir(selectedService.rootDir || '.');
-		setEditSvcBuildMode(selectedService.buildMode || 'auto');
-		setEditSvcRuntimeEngine(selectedService.runtimeEngine || 'auto');
-		setEditSvcRuntimeVersion(selectedService.runtimeVersion || '');
-		setEditSvcPackageManager(selectedService.packageManager || 'auto');
-		setEditSvcInstallCommand(selectedService.installCommand || '');
-		setEditSvcBuildCommand(selectedService.buildCommand || '');
-		setEditSvcStartCommand(selectedService.startCommand || '');
-		setEditSvcGitToken('');
-		setEditSvcInlineDockerfile(selectedService.inlineDockerfile || '');
-		setEditSvcInlineCompose(selectedService.inlineCompose || '');
 		setEditSvcPorts(selectedService.ports || []);
 		setEditSvcVolumes(selectedService.volumes || []);
 		setEditSvcRestartPolicy(selectedService.restartPolicy || 'unless-stopped');
@@ -670,17 +763,16 @@ export function ProjectsSection({
 		};
 	}, [createServiceProject, serviceKindTab, svcRepoUrl]);
 
-	const saveServiceSettingsRef = useRef<() => void>(() => {});
+	const saveServiceSettingsRef = useRef<() => Promise<void>>(async () => {});
 
-	useEffect(() => {
-		if (detailTab !== 'settings') return;
-		if (isServiceSettingsDirty) {
-			remind(true, () => saveServiceSettingsRef.current(), resetServiceSettingsDraft, savingSvcSettings);
-		} else {
-			remind(false);
-		}
-		return () => remind(false);
-	}, [detailTab, isServiceSettingsDirty, savingSvcSettings, remind, resetServiceSettingsDraft]);
+	useDirtyTracker({
+		id: `service-settings-${selectedService?.id ?? 'none'}`,
+		isDirty: detailTab === 'settings' && isServiceSettingsDirty,
+		saving: savingSvcSettings,
+		label: selectedService ? `${selectedService.name} settings` : 'Service settings',
+		onSave: () => saveServiceSettingsRef.current(),
+		onReset: resetServiceSettingsDraft,
+	});
 
 	const resetServiceForm = () => {
 		setSvcName('');
@@ -803,7 +895,7 @@ export function ProjectsSection({
 			const res = await apiFetch<{ ok: boolean; sharedPulseUsernames?: string[] }>(`/api/v1/projects/${project.id}`, { method: 'DELETE' });
 			notifyParentShares(res.sharedPulseUsernames);
 			setSettingsProject(null);
-			if (filesProjectId === project.id) setFilesProjectId(null);
+			if (filesProjectId === project.id) goToProjects(true);
 			await loadAll();
 			notify('ok', `Deleted project "${project.name}"`);
 		} catch (err) {
@@ -848,19 +940,16 @@ export function ProjectsSection({
 					deployNow: kind === 'folder' ? false : svcDeployNow,
 				}),
 			});
+			const targetProject = createServiceProject;
 			setCreateServiceProject(null);
 			resetServiceForm();
 			await loadAll();
-			setSelectedServiceId(res.service.id);
-			if (kind === 'folder') {
-				setTimeout(() => setDetailTab('files'), 0);
-			}
 			if (res.deployment) {
 				watchingLiveDeployIdRef.current = res.deployment.id;
 				setActiveDeployId(res.deployment.id);
-				setDetailTab('overview');
 				setOverviewLogTab('deployment');
 			}
+			openService(targetProject, res.service, kind === 'folder' ? 'files' : 'overview');
 			notify('ok', kind === 'folder' ? `Created empty workspace "${res.service.name}" — upload your files to deploy` : `Created service "${res.service.name}"`);
 		} catch (err) {
 			notify('err', err instanceof Error ? err.message : 'Failed to create service');
@@ -887,6 +976,9 @@ export function ProjectsSection({
 				body: JSON.stringify(payload),
 			});
 			setServices((prev) => prev.map((s) => (s.id === selectedService.id ? res.service : s)));
+			if (selectedServiceProject && res.service.slug !== selectedService.slug) {
+				openService(selectedServiceProject, res.service, detailTab, true);
+			}
 			await loadServiceDetail(selectedService.id, { silent: true });
 			if (redeployAfter) {
 				await handleDeployService(selectedService.id);
@@ -899,9 +991,7 @@ export function ProjectsSection({
 			setSavingSvcSettings(false);
 		}
 	};
-	saveServiceSettingsRef.current = () => {
-		void handleSaveServiceSettings(false);
-	};
+	saveServiceSettingsRef.current = () => handleSaveServiceSettings(false);
 
 	const handleDeployService = async (serviceId: string) => {
 		try {
@@ -911,7 +1001,11 @@ export function ProjectsSection({
 			setDetailTab('overview');
 			setOverviewLogTab('deployment');
 			await loadServiceDetail(serviceId);
-			notify('ok', 'Deployment started...');
+			toast({
+				type: 'info',
+				title: 'Deployment started',
+				description: 'Building and verifying new process before switching over.',
+			});
 		} catch (err) {
 			notify('err', err instanceof Error ? err.message : 'Failed to deploy service');
 		}
@@ -947,7 +1041,7 @@ export function ProjectsSection({
 		if (!ok) return;
 		try {
 			await apiFetch(`/api/v1/services/${service.id}`, { method: 'DELETE' });
-			setSelectedServiceId(null);
+			goToProjects(true);
 			await loadAll();
 			notify('ok', `Deleted service "${service.name}"`);
 		} catch (err) {
@@ -958,19 +1052,51 @@ export function ProjectsSection({
 	// -------------------------------------------------------------------------
 	// SUB-VIEW: Project Files (opened via folder icon next to project name)
 	// -------------------------------------------------------------------------
-	if (filesProject) {
+	if (route.kind === 'project-files') {
+		if (loading && !filesProject) {
+			return (
+				<LoadingState loading className="space-y-4">
+					<div className="flex items-center gap-3 border-b border-(--border)/12 pb-3">
+						<Button size="icon-sm" variant="secondary" shape="pill" ghost>
+							<ArrowLeft className="h-4 w-4" />
+						</Button>
+						<div className="flex items-center gap-2 text-sm">
+							<span className="text-(--text-muted)">{route.projectSlug}</span>
+							<ChevronRight className="h-3.5 w-3.5 text-(--text-muted)/60" />
+							<span className="font-bold text-(--text)">Files</span>
+						</div>
+					</div>
+					<Card className="min-h-[380px]">
+						<div className="space-y-3 py-2 text-xs text-(--text-muted)">
+							<div>Loading project workspace…</div>
+						</div>
+					</Card>
+				</LoadingState>
+			);
+		}
+		if (!filesProject) {
+			return (
+				<ErrorState
+					title={loadError ? 'Failed to load project' : 'Project not found'}
+					description={loadError || `No project matches "${route.projectSlug}".`}
+					blame={loadError ? 'server' : 'client'}
+					onRetry={loadError ? () => void loadAll() : undefined}
+					action={
+						<Button size="sm" shape="pill" onClick={() => goToProjects()}>
+							<ArrowLeft className="h-3.5 w-3.5" /> Back to Projects
+						</Button>
+					}
+				/>
+			);
+		}
 		return (
 			<div className="space-y-4">
 				<div className="flex items-center gap-3 border-b border-(--border)/12 pb-3">
-					<button
-						type="button"
-						onClick={() => setFilesProjectId(null)}
-						className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-(--text-muted) transition hover:bg-(--foreground)/50 hover:text-(--text)"
-					>
+					<Button size="icon-sm" variant="secondary" shape="pill" ghost onClick={() => goToProjects()} title="Back to projects">
 						<ArrowLeft className="h-4 w-4" />
-					</button>
+					</Button>
 					<div className="flex items-center gap-2 text-sm">
-						<button type="button" onClick={() => setFilesProjectId(null)} className="cursor-pointer text-(--text-muted) hover:text-(--text)">
+						<button type="button" onClick={() => goToProjects()} className="cursor-pointer text-(--text-muted) hover:text-(--text)">
 							{filesProject.name}
 						</button>
 						<ChevronRight className="h-3.5 w-3.5 text-(--text-muted)/60" />
@@ -983,8 +1109,79 @@ export function ProjectsSection({
 	}
 
 	// -------------------------------------------------------------------------
-	// SUB-VIEW: Service Detail (opened by clicking any service tile)
+	// SUB-VIEW: Service Detail (dedicated URL `/<project>/<service>[/<tab>]`)
 	// -------------------------------------------------------------------------
+	if (route.kind === 'service' && (!selectedService || !selectedServiceProject)) {
+		if (loading) {
+			return (
+				<LoadingState loading className="flex min-h-0 flex-1 flex-col gap-5">
+					<Card size="sm" className="shrink-0 space-y-2.5">
+						<div className="flex flex-wrap items-center gap-2">
+							<Button size="icon-sm" variant="secondary" shape="pill">
+								<ArrowLeft className="h-3.5 w-3.5" />
+							</Button>
+							<div className="inline-flex h-8 items-center gap-1.5 rounded-full border border-(--border)/12 bg-(--foreground)/45 px-3.5 text-xs">
+								<span className="text-(--text-muted)">{route.projectSlug}</span>
+								<ChevronRight className="h-3 w-3 text-(--text-muted)/60" />
+								<span className="font-bold text-(--text)">{route.serviceSlug}</span>
+								<span className="h-3.5 w-px bg-(--border)/15 mx-1" />
+								<StatusDot status="running" showLabel />
+							</div>
+							<Button size="sm" shape="pill">
+								<Rocket className="h-3.5 w-3.5" /> Deploy
+							</Button>
+							<Button size="sm" variant="secondary" shape="pill">
+								<Pause className="h-3.5 w-3.5" /> Pause
+							</Button>
+							<Button size="sm" variant="secondary" shape="pill">
+								<RotateCw className="h-3.5 w-3.5" /> Restart
+							</Button>
+						</div>
+						<div className="flex items-center justify-between border-t border-(--border)/10 pt-2 text-xs text-(--text-muted)">
+							<span className="font-mono text-[11px]">Latest Deployment · Loading deployment status…</span>
+							<span className="font-mono text-[11px]">container · Up</span>
+						</div>
+					</Card>
+					<div className="shrink-0">
+						<Tabs
+							variant="underline"
+							size="sm"
+							activeTab={detailTab}
+							onChange={() => {}}
+							tabs={[
+								{ id: 'overview', label: 'Overview', icon: <Terminal className="h-3.5 w-3.5" /> },
+								{ id: 'source', label: 'Source', icon: <Code2 className="h-3.5 w-3.5" /> },
+								{ id: 'deployments', label: 'Deployments', icon: <Rocket className="h-3.5 w-3.5" /> },
+								{ id: 'env', label: 'Environment', icon: <KeyRound className="h-3.5 w-3.5" /> },
+								{ id: 'domains', label: 'Domains', icon: <Globe className="h-3.5 w-3.5" /> },
+								{ id: 'files', label: 'Files', icon: <FolderOpen className="h-3.5 w-3.5" /> },
+								{ id: 'settings', label: 'Settings', icon: <Settings className="h-3.5 w-3.5" /> },
+							]}
+						/>
+					</div>
+					<Card className="min-h-[320px] flex-1">
+						<div className="space-y-2 font-mono text-xs text-(--text-muted)">
+							<div>Connecting to service stream…</div>
+						</div>
+					</Card>
+				</LoadingState>
+			);
+		}
+		return (
+			<ErrorState
+				title={loadError ? 'Failed to load service' : 'Service not found'}
+				description={loadError || `No service matches "/${route.projectSlug}/${route.serviceSlug}".`}
+				blame={loadError ? 'server' : 'client'}
+				onRetry={loadError ? () => void loadAll() : undefined}
+				action={
+					<Button size="sm" shape="pill" onClick={() => goToProjects()}>
+						<ArrowLeft className="h-3.5 w-3.5" /> Back to Projects
+					</Button>
+				}
+			/>
+		);
+	}
+
 	if (selectedService && selectedServiceProject) {
 		const webhookUrl = `${window.location.origin}/api/v1/webhooks/git/${selectedService.id}`;
 		const primaryContainer = serviceContainers[0];
@@ -1004,33 +1201,39 @@ export function ProjectsSection({
 						: 'stopped'
 				: selectedService.lastDeploymentStatus;
 		const containerActive = primaryContainer?.state === 'running' || primaryContainer?.state === 'restarting';
+		const currentInstanceDeploymentId = containerActive
+			? primaryContainer?.labels?.['xernerx.panel.deployment'] || deployments.find((d) => d.status === 'running')?.id || null
+			: null;
 		const hasQuickLinks = (selectedService.domains && selectedService.domains.some((d) => d.enabled)) || selectedService.ports.length > 0;
 
 		return (
 			<div className={detailTab === 'overview' ? 'flex min-h-0 flex-1 flex-col gap-5' : 'space-y-5 pb-6'}>
-				<div className="shrink-0 rounded-3xl border border-(--border)/12 bg-(--foreground)/65 px-4 py-3 shadow-sm backdrop-blur-md space-y-2.5">
+				<Card size="sm" className="shrink-0 space-y-2.5">
 					<div className="flex flex-wrap items-center justify-between gap-3">
 						<div className="flex flex-wrap items-center gap-2 min-w-0">
-							<button
-								type="button"
-								onClick={() => setSelectedServiceId(null)}
+							<Button
+								size="icon-sm"
+								variant="secondary"
+								shape="pill"
+								onClick={() => goToProjects()}
 								title="Back to projects"
-								className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-(--border)/12 bg-(--foreground)/45 text-(--text) shadow-sm backdrop-blur-md transition-all hover:border-(--accent)/45 hover:bg-(--foreground)/75 active:scale-[0.98]"
 							>
 								<ArrowLeft className="h-3.5 w-3.5 shrink-0" />
-							</button>
+							</Button>
 
 							<div className="inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full border border-(--border)/12 bg-(--foreground)/45 px-3.5 text-xs shadow-sm backdrop-blur-md">
-								<button type="button" onClick={() => setSelectedServiceId(null)} className="cursor-pointer text-(--text-muted) hover:text-(--text) whitespace-nowrap">
+								<button type="button" onClick={() => goToProjects()} className="cursor-pointer text-(--text-muted) hover:text-(--text) whitespace-nowrap">
 									{selectedServiceProject.name}
 								</button>
 								<ChevronRight className="h-3 w-3 shrink-0 text-(--text-muted)/60" />
-								<h2 className="font-bold text-(--text) truncate">{selectedService.name}</h2>
+								<Heading as="h2" size="xs" display={false} truncate className="text-xs!">
+									{selectedService.name}
+								</Heading>
 								<span className="h-3.5 w-px bg-(--border)/15 mx-1 shrink-0" />
 								<StatusDot status={effectiveStatus} showLabel />
 							</div>
 
-							<Button size="sm" className="rounded-full shrink-0" onClick={() => void handleDeployService(selectedService.id)}>
+							<Button size="sm" shape="pill" className="shrink-0" onClick={() => void handleDeployService(selectedService.id)}>
 								<Rocket className="h-3.5 w-3.5 shrink-0" /> Deploy
 							</Button>
 							{primaryContainer && (
@@ -1039,7 +1242,8 @@ export function ProjectsSection({
 										<Button
 											size="sm"
 											variant="secondary"
-											className="rounded-full shrink-0"
+											shape="pill"
+											className="shrink-0"
 											loading={serviceActionBusy === 'stop'}
 											disabled={Boolean(serviceActionBusy)}
 											onClick={() => void handleServiceAction(selectedService.id, 'stop')}
@@ -1051,7 +1255,8 @@ export function ProjectsSection({
 										<Button
 											size="sm"
 											variant="secondary"
-											className="rounded-full shrink-0"
+											shape="pill"
+											className="shrink-0"
 											loading={serviceActionBusy === 'start'}
 											disabled={Boolean(serviceActionBusy)}
 											onClick={() => void handleServiceAction(selectedService.id, 'start')}
@@ -1063,7 +1268,8 @@ export function ProjectsSection({
 									<Button
 										size="sm"
 										variant="secondary"
-										className="rounded-full shrink-0"
+										shape="pill"
+										className="shrink-0"
 										loading={serviceActionBusy === 'restart'}
 										disabled={Boolean(serviceActionBusy)}
 										onClick={() => void handleServiceAction(selectedService.id, 'restart')}
@@ -1081,20 +1287,18 @@ export function ProjectsSection({
 									.filter((d) => d.enabled)
 									.map((d) =>
 										d.mode === 'dns' ? (
-											<button
+											<Button
 												key={d.id}
-												type="button"
-												onClick={() => {
-													const addr = d.srv ? d.hostname : `${d.hostname}:${d.hostPort || d.containerPort}`;
-													void navigator.clipboard.writeText(addr);
-													notify('ok', `Copied ${addr}`);
-												}}
-												className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-(--border)/20 bg-(--background)/55 px-3 font-mono text-[11px] font-medium text-(--text) transition hover:border-(--accent)/45 hover:text-(--accent)"
+												size="xs"
+												variant="copy"
+												shape="pill"
+												copyValue={d.srv ? d.hostname : `${d.hostname}:${d.hostPort || d.containerPort}`}
+												toastTitle={`Copied ${d.srv ? d.hostname : `${d.hostname}:${d.hostPort || d.containerPort}`}`}
+												className="font-mono"
 												title="Direct DNS (click to copy)"
 											>
 												<Network className="h-3 w-3 text-(--accent)" /> {d.srv ? d.hostname : `${d.hostname}:${d.hostPort || d.containerPort}`}
-												<Copy className="h-2.5 w-2.5 opacity-60" />
-											</button>
+											</Button>
 										) : (
 											<a
 												key={d.id}
@@ -1129,13 +1333,25 @@ export function ProjectsSection({
 							{latestDeployment ? (
 								<div className="flex flex-wrap items-center gap-2.5 min-w-0">
 									<span className="text-[10px] font-semibold uppercase tracking-wider text-(--text-muted)">Latest Deployment</span>
-									{latestDeployment.status === 'failed' && <StatusDot status={latestDeployment.status} showLabel />}
+									{(latestDeployment.status === 'failed' || latestDeployment.status === 'rolled_back') && (
+										<StatusDot status={latestDeployment.status} showLabel />
+									)}
 									<span className="font-mono text-[11px] text-(--text) truncate max-w-sm">
 										{latestDeployment.commitSha ? `${latestDeployment.commitSha} — ` : ''}
 										{latestDeployment.commitMessage ||
 											latestDeployment.image ||
 											(latestDeployment.branch ? `Branch ${latestDeployment.branch}` : `Deployment ${latestDeployment.id.slice(0, 8)}`)}
 									</span>
+									{(latestDeployment.status === 'rolled_back' || latestDeployment.status === 'failed') && latestDeployment.error && (
+										<span
+											title={latestDeployment.error}
+											className={`font-mono text-[11px] truncate max-w-md ${
+												latestDeployment.status === 'rolled_back' ? 'text-[var(--accent-orange)]' : 'text-[var(--accent-red)]'
+											}`}
+										>
+											· {latestDeployment.error}
+										</span>
+									)}
 									<span className="font-mono text-[11px] text-(--text-muted)">
 										{latestDeployment.durationMs ? `${(latestDeployment.durationMs / 1000).toFixed(1)}s` : latestDeployment.trigger}
 									</span>
@@ -1152,37 +1368,25 @@ export function ProjectsSection({
 							)}
 						</div>
 					)}
-				</div>
+				</Card>
 
 				{/* Underline tabs */}
-				<div className="shrink-0 flex flex-wrap gap-5 border-b border-(--border)/12">
-					{(
-						[
-							{ id: 'overview', label: 'Overview', icon: Terminal },
-							{ id: 'source', label: 'Source', icon: Code2 },
-							{ id: 'deployments', label: 'Deployments', icon: Rocket },
-							{ id: 'env', label: 'Environment', icon: KeyRound },
-							{ id: 'domains', label: 'Domains', icon: Globe },
-							{ id: 'files', label: 'Files', icon: FolderOpen },
-							{ id: 'settings', label: selectedService.configDirtySince ? 'Settings •' : 'Settings', icon: Settings },
-						] as const
-					).map((tab) => {
-						const Icon = tab.icon;
-						const active = detailTab === tab.id;
-						return (
-							<button
-								key={tab.id}
-								type="button"
-								onClick={() => setDetailTab(tab.id)}
-								className={`relative inline-flex cursor-pointer items-center gap-1.5 pb-2.5 text-xs font-semibold transition ${
-									active ? 'text-(--text)' : 'text-(--text-muted) hover:text-(--text)'
-								}`}
-							>
-								<Icon className={`h-3.5 w-3.5 ${active ? 'text-(--accent)' : ''}`} /> {tab.label}
-								{active && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-(--accent)" />}
-							</button>
-						);
-					})}
+				<div className="shrink-0">
+					<Tabs
+						variant="underline"
+						size="sm"
+						activeTab={detailTab}
+						onChange={(id) => setDetailTab(id as typeof detailTab)}
+						tabs={[
+							{ id: 'overview', label: 'Overview', icon: <Terminal className="h-3.5 w-3.5" /> },
+							{ id: 'source', label: 'Source', icon: <Code2 className="h-3.5 w-3.5" /> },
+							{ id: 'deployments', label: 'Deployments', icon: <Rocket className="h-3.5 w-3.5" /> },
+							{ id: 'env', label: 'Environment', icon: <KeyRound className="h-3.5 w-3.5" /> },
+							{ id: 'domains', label: 'Domains', icon: <Globe className="h-3.5 w-3.5" /> },
+							{ id: 'files', label: 'Files', icon: <FolderOpen className="h-3.5 w-3.5" /> },
+							{ id: 'settings', label: selectedService.configDirtySince ? 'Settings •' : 'Settings', icon: <Settings className="h-3.5 w-3.5" /> },
+						]}
+					/>
 				</div>
 
 				{detailTab === 'overview' && (
@@ -1192,38 +1396,29 @@ export function ProjectsSection({
 							if (!dbTpl) return null;
 							const endpoint = `${selectedService.networkAlias}:${dbTpl.internalPort}`;
 							return (
-								<div className="shrink-0 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-(--border)/12 bg-(--foreground)/55 px-4 py-2.5 text-xs backdrop-blur-md">
-									<div className="flex flex-wrap items-center gap-3 min-w-0">
-										<span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-semibold ${dbTpl.accentClass}`}>
-											<Database className="h-3 w-3" /> {dbTpl.label}
-										</span>
-										<span className="font-mono text-(--text-muted)">
-											Internal: <strong className="text-(--text)">{endpoint}</strong>
-										</span>
-										<span className="hidden sm:inline font-mono text-(--text-muted)">
-											Network: <span className="text-(--accent)">{selectedServiceProject.networkName}</span>
-										</span>
+								<Card size="sm" className="shrink-0">
+									<div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+										<div className="flex flex-wrap items-center gap-3 min-w-0">
+											<span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-semibold ${dbTpl.accentClass}`}>
+												<Database className="h-3 w-3" /> {dbTpl.label}
+											</span>
+											<span className="font-mono text-(--text-muted)">
+												Internal: <strong className="text-(--text)">{endpoint}</strong>
+											</span>
+											<span className="hidden sm:inline font-mono text-(--text-muted)">
+												Network: <span className="text-(--accent)">{selectedServiceProject.networkName}</span>
+											</span>
+										</div>
+										<div className="flex items-center gap-2">
+											<Button size="xs" variant="copy" shape="pill" copyValue={endpoint} toastTitle={`Copied ${endpoint}`}>
+												Copy Host
+											</Button>
+											<Button size="xs" variant="secondary" shape="pill" onClick={() => setDetailTab('env')}>
+												<KeyRound className="h-3 w-3" /> Credentials
+											</Button>
+										</div>
 									</div>
-									<div className="flex items-center gap-2">
-										<button
-											type="button"
-											onClick={() => {
-												void navigator.clipboard.writeText(endpoint);
-												notify('ok', `Copied ${endpoint}`);
-											}}
-											className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-(--border)/15 bg-(--background)/60 px-2.5 py-1 text-[11px] font-medium text-(--text) transition hover:border-(--accent)/45"
-										>
-											<Copy className="h-3 w-3" /> Copy Host
-										</button>
-										<button
-											type="button"
-											onClick={() => setDetailTab('env')}
-											className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-(--border)/15 bg-(--background)/60 px-2.5 py-1 text-[11px] font-medium text-(--accent) transition hover:border-(--accent)/45"
-										>
-											<KeyRound className="h-3 w-3" /> Credentials
-										</button>
-									</div>
-								</div>
+								</Card>
 							);
 						})()}
 						{(() => {
@@ -1304,9 +1499,41 @@ export function ProjectsSection({
 												watchingLiveDeployIdRef.current = null;
 											}
 											const refreshed = await loadServiceDetail(selectedService.id);
-											if (wasWatchingLive && payload?.deployment?.status === 'running' && refreshed && refreshed.containers.length > 0) {
-												setOverviewLogTab('process');
-												setLogReconnectKey((k) => k + 1);
+											if (wasWatchingLive && payload?.deployment) {
+												const dep = payload.deployment;
+												if (dep.status === 'running') {
+													toast({
+														type: 'success',
+														title: `${selectedService.name} deployed`,
+														description: 'New process verified healthy — previous process replaced.',
+													});
+													if (refreshed && refreshed.containers.length > 0) {
+														setOverviewLogTab('process');
+														setLogReconnectKey((k) => k + 1);
+													}
+												} else if (dep.status === 'rolled_back') {
+													toast({
+														type: 'warning',
+														title: `${selectedService.name}: Deploy rolled back`,
+														description: dep.error
+															? `${dep.error} — previous process kept running.`
+															: 'New process failed startup check — previous process kept running.',
+														stack: dep.errorStack || undefined,
+														duration: 10000,
+														action: {
+															label: 'Deployments',
+															onClick: () => setDetailTab('deployments'),
+														},
+													});
+												} else if (dep.status === 'failed') {
+													toast({
+														type: 'error',
+														title: `${selectedService.name}: Deployment failed`,
+														description: dep.error || payload.error || 'Deployment failed with an error.',
+														stack: dep.errorStack || undefined,
+														duration: 10000,
+													});
+												}
 											}
 										}}
 									/>
@@ -1314,17 +1541,15 @@ export function ProjectsSection({
 							}
 
 							return (
-								<div className="rounded-3xl border border-(--border)/12 bg-(--foreground)/55 py-16 px-6 text-center space-y-3 backdrop-blur-md">
-									<div className="text-sm font-semibold text-(--text)">No deployments yet</div>
-									<p className="text-xs text-(--text-muted) max-w-md mx-auto">
-										Deploy this service to stream live build &amp; process logs right here.
-									</p>
-									<div className="pt-1">
-										<Button size="sm" className="rounded-full" onClick={() => void handleDeployService(selectedService.id)}>
+								<EmptyState
+									title="No deployments yet"
+									description="Deploy this service to stream live build & process logs right here."
+									action={
+										<Button size="sm" shape="pill" onClick={() => void handleDeployService(selectedService.id)}>
 											<Rocket className="h-3.5 w-3.5" /> Deploy Now
 										</Button>
-									</div>
-								</div>
+									}
+								/>
 							);
 						})()}
 					</div>
@@ -1348,81 +1573,111 @@ export function ProjectsSection({
 				)}
 
 				{detailTab === 'deployments' && (
-					<div className="rounded-3xl border border-(--border)/12 bg-(--foreground)/65 shadow-sm backdrop-blur-md overflow-hidden">
-						<div tabIndex={0} role="region" aria-label="Deployment history" className="overflow-x-auto focus:outline-none">
-							<table className="w-full border-collapse text-left text-xs">
-								<thead className="sticky top-0 z-10 border-b border-(--border)/12 bg-(--foreground)/85 backdrop-blur-md">
-									<tr className="text-[11px] font-semibold uppercase tracking-wider text-(--text-muted)">
-										<th scope="col" className="py-3 pl-5 pr-3">
-											Status
-										</th>
-										<th scope="col" className="px-3 py-3">
-											Deployment
-										</th>
-										<th scope="col" className="px-3 py-3">
-											Trigger
-										</th>
-										<th scope="col" className="px-3 py-3">
-											Duration
-										</th>
-										<th scope="col" className="px-3 py-3">
-											Started
-										</th>
-										<th scope="col" className="py-3 pl-3 pr-5 text-right">
-											Logs
-										</th>
-									</tr>
-								</thead>
-								<tbody className="divide-y divide-(--border)/10">
-									{deployments.length === 0 ? (
-										<tr>
-											<td colSpan={6} className="py-12 text-center text-xs text-(--text-muted)">
-												No deployments yet. Click <strong>Deploy</strong> above to start your first deployment.
-											</td>
-										</tr>
-									) : (
-										deployments.map((d, idx) => (
-											<tr
-												key={d.id}
-												onClick={() => {
-													watchingLiveDeployIdRef.current = null;
-													setActiveDeployId(d.id);
-													setOverviewLogTab('deployment');
-													setDetailTab('overview');
-												}}
-												className="cursor-pointer transition hover:bg-(--foreground)/45"
-											>
-												<td className="py-3.5 pl-5 pr-3 whitespace-nowrap">
-													<StatusDot status={d.status} showLabel />
-												</td>
-												<th scope="row" className="px-3 py-3.5 font-normal">
-													<div className="flex items-center gap-2">
-														<span className="font-mono font-semibold text-(--text)">
-															{d.commitSha ? `${d.commitSha} — ` : ''}
-															{d.commitMessage || d.image || (d.branch ? `Branch ${d.branch}` : `Deployment ${d.id.slice(0, 8)}`)}
-														</span>
-														{idx === 0 && (
-															<span className="rounded-full bg-(--accent)/15 px-2 py-0.5 text-[10px] font-semibold text-(--accent)">Latest</span>
-														)}
-													</div>
-												</th>
-												<td className="px-3 py-3.5 font-mono text-(--text-muted) whitespace-nowrap">{d.trigger}</td>
-												<td className="px-3 py-3.5 font-mono text-(--text-muted) whitespace-nowrap">
-													{d.durationMs ? `${(d.durationMs / 1000).toFixed(1)}s` : '—'}
-												</td>
-												<td className="px-3 py-3.5 text-(--text-muted) whitespace-nowrap">{new Date(d.startedAt).toLocaleString()}</td>
-												<td className="py-3.5 pl-3 pr-5 text-right whitespace-nowrap">
-													<span className="inline-flex items-center gap-1 rounded-full border border-(--border)/15 bg-(--background)/55 px-3 py-1 text-[11px] font-semibold text-(--text) transition hover:border-(--accent)/45 hover:text-(--accent)">
-														Inspect <ChevronRight className="h-3 w-3" />
+					<LoadingState
+						loading={loadingDetail && deployments.length === 0}
+						error={
+							detailError ? (
+								<ErrorState
+									layout="compact"
+									title="Failed to load deployments"
+									description={detailError}
+									blame="server"
+									onRetry={() => void loadServiceDetail(selectedService.id)}
+								/>
+							) : null
+						}
+						isEmpty={deployments.length === 0}
+						empty={
+							<EmptyState
+								icon={<Rocket className="h-6 w-6" />}
+								title="No deployments yet"
+								description="Click Deploy above to build and start your first deployment."
+								action={
+									<Button size="sm" shape="pill" onClick={() => void handleDeployService(selectedService.id)}>
+										<Rocket className="h-3.5 w-3.5" /> Deploy Now
+									</Button>
+								}
+							/>
+						}
+					>
+						<Table size="sm" stickyHeader hoverable ariaLabel="Deployment history">
+							<TableHead>
+								<TableRow>
+									<TableHeader>Status</TableHeader>
+									<TableHeader>Deployment</TableHeader>
+									<TableHeader>Trigger</TableHeader>
+									<TableHeader>Duration</TableHeader>
+									<TableHeader>Started</TableHeader>
+									<TableHeader align="right">Logs</TableHeader>
+								</TableRow>
+							</TableHead>
+							<TableBody>
+								{(loadingDetail && deployments.length === 0
+									? ([
+											{ id: '__d1', status: 'running', trigger: 'manual', durationMs: 2400, startedAt: new Date().toISOString() },
+											{ id: '__d2', status: 'running', trigger: 'manual', durationMs: 1800, startedAt: new Date().toISOString() },
+											{ id: '__d3', status: 'running', trigger: 'manual', durationMs: 2100, startedAt: new Date().toISOString() },
+										] as DeploymentRecord[])
+									: deployments
+								).map((d, idx) => (
+									<TableRow
+										key={d.id}
+										interactive
+										onClick={() => {
+											watchingLiveDeployIdRef.current = null;
+											setActiveDeployId(d.id);
+											setOverviewLogTab('deployment');
+											setDetailTab('overview');
+										}}
+									>
+										<TableCell className="whitespace-nowrap">
+											<StatusDot status={d.status === 'running' && d.id !== currentInstanceDeploymentId ? 'succeeded' : d.status} showLabel />
+										</TableCell>
+										<TableRowHeader>
+											<div className="space-y-0.5 min-w-0">
+												<div className="flex items-center gap-2">
+													<span className="font-mono font-semibold text-(--text)">
+														{d.commitSha ? `${d.commitSha} — ` : ''}
+														{d.commitMessage || d.image || (d.branch ? `Branch ${d.branch}` : `Deployment ${d.id.slice(0, 8)}`)}
 													</span>
-												</td>
-											</tr>
-										))
-									)}
-								</tbody>
-							</table>
-						</div>
-					</div>
+													{d.id === currentInstanceDeploymentId && (
+														<Badge variant="green" size="sm" dot>
+															Current
+														</Badge>
+													)}
+													{idx === 0 && d.id !== currentInstanceDeploymentId && (
+														<Badge variant="accent" size="sm">
+															Latest
+														</Badge>
+													)}
+												</div>
+												{d.error && (
+													<div
+														title={d.error}
+														className={`truncate max-w-xl font-mono text-[11px] font-normal ${
+															d.status === 'rolled_back' ? 'text-[var(--accent-orange)]' : 'text-[var(--accent-red)]'
+														}`}
+													>
+														{d.error}
+													</div>
+												)}
+											</div>
+										</TableRowHeader>
+										<TableCell className="font-mono text-(--text-muted) whitespace-nowrap">{d.trigger}</TableCell>
+										<TableCell numeric className="text-(--text-muted) whitespace-nowrap">
+											{d.durationMs ? `${(d.durationMs / 1000).toFixed(1)}s` : '—'}
+										</TableCell>
+										<TableCell className="text-(--text-muted) whitespace-nowrap">{new Date(d.startedAt).toLocaleString()}</TableCell>
+										<TableCell align="right" className="whitespace-nowrap">
+											<Badge variant="secondary" size="sm">
+												Inspect <ChevronRight className="h-3 w-3 inline" />
+											</Badge>
+										</TableCell>
+									</TableRow>
+								))}
+							</TableBody>
+						</Table>
+					</LoadingState>
 				)}
 
 				{detailTab === 'env' && (
@@ -1459,85 +1714,73 @@ export function ProjectsSection({
 					/>
 				)}
 
-				{detailTab === 'settings' && (() => {
-					const SETTINGS_CARD = 'rounded-3xl border border-(--border)/12 bg-(--foreground)/65 p-5 sm:p-6 shadow-sm backdrop-blur-md space-y-5';
-
-					return (
-						<div className="space-y-5">
-							<PreventLossConfirmation active={isServiceSettingsDirty} />
-							{selectedService.configDirtySince && (
-								<div className="flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-[var(--accent-orange)]/35 bg-[var(--accent-orange)]/10 px-5 py-3.5">
-									<div className="flex items-center gap-2.5 text-xs text-[var(--accent-orange)]">
-										<AlertTriangle className="h-4 w-4 shrink-0" />
-										<span>Configuration changed since last deploy — redeploy to recreate the container with the updated settings.</span>
-									</div>
-									<Button size="sm" className="rounded-full" onClick={() => void handleDeployService(selectedService.id)}>
+				{detailTab === 'settings' && (
+					<div className="space-y-5">
+						<PreventLossConfirmation active={isServiceSettingsDirty} />
+						{selectedService.configDirtySince && (
+							<Alert
+								variant="warning"
+								size="sm"
+								description="Configuration changed since last deploy — redeploy to recreate the container with the updated settings."
+								action={
+									<Button size="sm" shape="pill" onClick={() => void handleDeployService(selectedService.id)}>
 										<Rocket className="h-3.5 w-3.5" /> Redeploy Now
 									</Button>
-								</div>
-							)}
+								}
+							/>
+						)}
 
-							<form
-								onSubmit={(e) => {
-									e.preventDefault();
-									void handleSaveServiceSettings(false);
-								}}
-								className="space-y-5"
+						<form
+							onSubmit={(e) => {
+								e.preventDefault();
+								void handleSaveServiceSettings(false);
+							}}
+							className="space-y-5"
+						>
+							{/* Card 1: General */}
+							<Card
+								title="General"
+								description="Service identity and container restart policy."
+								icon={<Settings className="h-4 w-4 text-(--accent)" />}
+								headerActions={
+									<div className="flex items-center gap-2">
+										<Badge variant="muted">{serviceSubtitle(selectedService)}</Badge>
+										<Button type="button" size="xs" variant="link" onClick={() => setDetailTab('source')}>
+											Source &amp; Build
+										</Button>
+									</div>
+								}
 							>
-								{/* Card 1: General */}
-								<div className={SETTINGS_CARD}>
-									<div className="flex flex-wrap items-center justify-between gap-2">
-										<div>
-											<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-												<Settings className="h-4 w-4 text-(--accent)" /> General
-											</h3>
-											<p className="text-xs text-(--text-muted) mt-0.5">Service identity and container restart policy.</p>
-										</div>
-										<div className="flex items-center gap-2">
-											<Badge variant="muted">{serviceSubtitle(selectedService)}</Badge>
-											<button
-												type="button"
-												onClick={() => setDetailTab('source')}
-												className="inline-flex cursor-pointer items-center gap-1 text-xs font-semibold text-(--accent) hover:underline"
-											>
-												Source &amp; Build <ChevronRight className="h-3.5 w-3.5" />
-											</button>
-										</div>
-									</div>
-
-									<div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-										<div className="space-y-1.5">
-											<label className="text-xs font-semibold text-(--text-muted)">Service Name</label>
-											<Input required value={editSvcName} onChange={(e) => setEditSvcName(e.target.value)} />
-										</div>
-										<div className="space-y-1.5">
-											<label className="text-xs font-semibold text-(--text-muted)">Restart Policy</label>
-											<Selector
-												value={editSvcRestartPolicy}
-												onChange={(v) => setEditSvcRestartPolicy(v as 'no' | 'always' | 'unless-stopped' | 'on-failure')}
-												options={[
-													{ value: 'unless-stopped', label: 'unless-stopped', hint: 'recommended' },
-													{ value: 'always', label: 'always' },
-													{ value: 'on-failure', label: 'on-failure' },
-													{ value: 'no', label: 'no', hint: 'one-shot / manual' },
-												]}
-											/>
-										</div>
+								<div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+									<Input label="Service Name" required value={editSvcName} onChange={(e) => setEditSvcName(e.target.value)} />
+									<div className="space-y-1.5">
+										<label className="text-xs font-semibold text-(--text-muted)">Restart Policy</label>
+										<Selector
+											value={editSvcRestartPolicy}
+											onChange={(v) => setEditSvcRestartPolicy(v as 'no' | 'always' | 'unless-stopped' | 'on-failure')}
+											options={[
+												{ value: 'unless-stopped', label: 'unless-stopped', hint: 'recommended' },
+												{ value: 'always', label: 'always' },
+												{ value: 'on-failure', label: 'on-failure' },
+												{ value: 'no', label: 'no', hint: 'one-shot / manual' },
+											]}
+										/>
 									</div>
 								</div>
+							</Card>
 
-								{/* Card 2: Networking & Storage */}
-								<div className={SETTINGS_CARD}>
-									<div>
-										<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-											<Network className="h-4 w-4 text-(--accent)" /> Networking &amp; Storage
-										</h3>
-										<p className="text-xs text-(--text-muted) mt-0.5">
-											Shared Docker network <code className="text-(--accent)">{selectedServiceProject.networkName}</code> — other services in{' '}
-											<strong>{selectedServiceProject.name}</strong> reach this service at <code className="text-(--text)">{selectedService.networkAlias}</code>.
-										</p>
-									</div>
-
+							{/* Card 2: Networking & Storage */}
+							<Card
+								title="Networking & Storage"
+								description={
+									<>
+										Shared Docker network <code className="text-(--accent)">{selectedServiceProject.networkName}</code> — other services in{' '}
+										<strong>{selectedServiceProject.name}</strong> reach this service at <code className="text-(--text)">{selectedService.networkAlias}</code>.
+									</>
+								}
+								icon={<Network className="h-4 w-4 text-(--accent)" />}
+							>
+								<div className="space-y-5">
 									<div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-2xl border border-(--border)/10 bg-(--background)/45 px-4 py-3 text-xs font-mono">
 										<div>
 											<div className="text-[10px] uppercase tracking-wider text-(--text-muted)">Internal Hostname</div>
@@ -1556,88 +1799,66 @@ export function ProjectsSection({
 										</div>
 									)}
 								</div>
+							</Card>
 
-								{/* Save Actions */}
-								<div className="flex flex-wrap items-center justify-end gap-2">
-									<Button type="submit" size="sm" variant="secondary" className="rounded-full" loading={savingSvcSettings}>
-										<Save className="h-3.5 w-3.5" /> Save Changes
-									</Button>
-									<Button
-										type="button"
-										size="sm"
-										className="rounded-full"
-										loading={savingSvcSettings}
-										onClick={() => void handleSaveServiceSettings(true)}
-									>
-										<Rocket className="h-3.5 w-3.5" /> Save &amp; Redeploy
-									</Button>
-								</div>
-							</form>
+							{/* Save Actions */}
+							<div className="flex flex-wrap items-center justify-end gap-2">
+								<Button type="submit" size="sm" variant="secondary" shape="pill" loading={savingSvcSettings}>
+									<Save className="h-3.5 w-3.5" /> Save Changes
+								</Button>
+								<Button type="button" size="sm" shape="pill" loading={savingSvcSettings} onClick={() => void handleSaveServiceSettings(true)}>
+									<Rocket className="h-3.5 w-3.5" /> Save &amp; Redeploy
+								</Button>
+							</div>
+						</form>
 
-							{selectedService.kind === 'git' && (
-								<div className={SETTINGS_CARD}>
+						{selectedService.kind === 'git' && (
+							<Card
+								title="Git Push Webhook"
+								description="Trigger automatic deployments whenever you push to this repository."
+								icon={<GitBranch className="h-4 w-4 text-(--accent)" />}
+							>
+								<div className="space-y-3 text-xs">
 									<div>
-										<h3 className="text-sm font-bold text-(--text) flex items-center gap-2">
-											<GitBranch className="h-4 w-4 text-(--accent)" /> Git Push Webhook
-										</h3>
-										<p className="text-xs text-(--text-muted) mt-0.5">Trigger automatic deployments whenever you push to this repository.</p>
-									</div>
-									<div className="space-y-3 text-xs">
-										<div>
-											<div className="text-(--text-muted) mb-1 font-semibold">Webhook URL</div>
-											<div className="flex items-center gap-2">
-												<code className="flex-1 rounded-2xl bg-(--background)/50 border border-(--border)/12 px-3.5 py-2 font-mono text-(--text) truncate">
-													{webhookUrl}
-												</code>
-												<Button
-													size="sm"
-													variant="secondary"
-													className="rounded-full"
-													onClick={() => {
-														void navigator.clipboard.writeText(webhookUrl);
-														notify('ok', 'Copied webhook URL');
-													}}
-												>
-													<Copy className="h-3.5 w-3.5" /> Copy
-												</Button>
-											</div>
+										<div className="text-(--text-muted) mb-1 font-semibold">Webhook URL</div>
+										<div className="flex items-center gap-2">
+											<code className="flex-1 rounded-2xl bg-(--background)/50 border border-(--border)/12 px-3.5 py-2 font-mono text-(--text) truncate">
+												{webhookUrl}
+											</code>
+											<Button size="sm" variant="copy" shape="pill" copyValue={webhookUrl} toastTitle="Copied webhook URL">
+												Copy
+											</Button>
 										</div>
-										<div>
-											<div className="text-(--text-muted) mb-1 font-semibold">Webhook Secret (HMAC-SHA256)</div>
-											<div className="flex items-center gap-2">
-												<code className="flex-1 rounded-2xl bg-(--background)/50 border border-(--border)/12 px-3.5 py-2 font-mono text-(--text) truncate">
-													{selectedService.webhookSecret}
-												</code>
-												<Button
-													size="sm"
-													variant="secondary"
-													className="rounded-full"
-													onClick={() => {
-														void navigator.clipboard.writeText(selectedService.webhookSecret || '');
-														notify('ok', 'Copied webhook secret');
-													}}
-												>
-													<Copy className="h-3.5 w-3.5" /> Copy
-												</Button>
-											</div>
+									</div>
+									<div>
+										<div className="text-(--text-muted) mb-1 font-semibold">Webhook Secret (HMAC-SHA256)</div>
+										<div className="flex items-center gap-2">
+											<code className="flex-1 rounded-2xl bg-(--background)/50 border border-(--border)/12 px-3.5 py-2 font-mono text-(--text) truncate">
+												{selectedService.webhookSecret}
+											</code>
+											<Button size="sm" variant="copy" shape="pill" copyValue={selectedService.webhookSecret || ''} toastTitle="Copied webhook secret">
+												Copy
+											</Button>
 										</div>
 									</div>
 								</div>
-							)}
+							</Card>
+						)}
 
-							{/* Danger Zone */}
-							<div className="rounded-3xl border border-[var(--accent-red)]/25 bg-(--foreground)/55 p-5 sm:p-6 shadow-sm backdrop-blur-md flex flex-wrap items-center justify-between gap-4">
+						{/* Danger Zone */}
+						<Card variant="danger">
+							<div className="flex flex-wrap items-center justify-between gap-4">
 								<div>
 									<div className="text-sm font-bold text-(--text)">Delete Service</div>
 									<p className="text-xs text-(--text-muted) mt-0.5">Stops and removes this service container, env vars, domains, and local files.</p>
 								</div>
-								<Button size="sm" variant="danger" className="rounded-full" onClick={() => void handleDeleteService(selectedService)}>
+								<Button size="sm" variant="danger" shape="pill" onClick={() => void handleDeleteService(selectedService)}>
 									<Trash2 className="h-3.5 w-3.5" /> Delete Service
 								</Button>
 							</div>
-						</div>
-					);
-				})()}
+						</Card>
+					</div>
+				)}
 			</div>
 		);
 	}
@@ -1645,8 +1866,6 @@ export function ProjectsSection({
 	// -------------------------------------------------------------------------
 	// MAIN EASYPANEL-INSPIRED VIEW: Projects -> Inline Services Grid
 	// -------------------------------------------------------------------------
-	const projectIconBtn = 'flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-(--text-muted) transition hover:bg-(--foreground)/55 hover:text-(--text)';
-
 	return (
 		<div className="space-y-6">
 			{/* Top actions: New Project + Server Settings gear */}
@@ -1655,62 +1874,79 @@ export function ProjectsSection({
 					<Plus className="h-3.5 w-3.5" /> New Project
 				</Button>
 				{canOpenServerSettings && onOpenServerSettings && (
-					<Button size="sm" variant="ghost" title="Server Settings" onClick={onOpenServerSettings}>
+					<Button size="icon-sm" variant="secondary" ghost title="Server Settings" onClick={onOpenServerSettings}>
 						<Settings className="h-4 w-4" />
 					</Button>
 				)}
 			</div>
 
-			{loading ? (
-				<div className="space-y-6">
-					{[0, 1].map((i) => (
-						<div key={i} className="space-y-3 animate-pulse">
-							<div className="h-5 w-36 rounded-full bg-(--border)/15" />
-							<div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
-								<div className="h-16 rounded-2xl bg-(--foreground)/45" />
-								<div className="h-16 rounded-2xl bg-(--foreground)/45" />
-							</div>
-						</div>
-					))}
-				</div>
-			) : projects.length === 0 ? (
-				<div className="py-16 text-center space-y-3">
-					<FolderKanban className="mx-auto h-7 w-7 text-(--accent)/70" />
-					<div className="space-y-1">
-						<div className="text-sm font-bold text-(--text)">No projects yet</div>
-						<p className="mx-auto max-w-sm text-xs text-(--text-muted)">Create a project to organize your apps &amp; databases on a shared Docker network.</p>
-					</div>
-					<div className="pt-1">
-						<Button size="sm" onClick={() => setShowCreateProject(true)}>
-							<Plus className="h-3.5 w-3.5" /> New Project
-						</Button>
-					</div>
-				</div>
-			) : (
+			<LoadingState
+				loading={loading}
+				refreshing={refreshing}
+				refreshLabel="Syncing projects"
+				error={
+					loadError ? (
+						<ErrorState
+							title="Failed to load projects"
+							description={loadError}
+							blame="server"
+							onRetry={() => void loadAll()}
+						/>
+					) : null
+				}
+				isEmpty={projects.length === 0}
+				empty={
+					<EmptyState
+						icon={<FolderKanban className="h-7 w-7" />}
+						title="No projects yet"
+						description="Create a project to organize your apps & databases on a shared Docker network."
+						action={
+							<Button size="sm" onClick={() => setShowCreateProject(true)}>
+								<Plus className="h-3.5 w-3.5" /> New Project
+							</Button>
+						}
+					/>
+				}
+			>
 				<div className="space-y-8">
-					{projects.map((project) => {
-						const projectServices = services.filter((s) => s.projectId === project.id);
+					{(loading && projects.length === 0
+						? ([
+								{ id: '__proj1', name: 'Workspace', slug: 'workspace', networkName: 'xernerx-proj-workspace' },
+								{ id: '__proj2', name: 'Services', slug: 'services', networkName: 'xernerx-proj-services' },
+							] as PanelProject[])
+						: projects
+					).map((project) => {
+						const projectServices =
+							loading && projects.length === 0
+								? ([
+										{ id: `${project.id}-s1`, projectId: project.id, name: 'web-app', slug: 'web-app', kind: 'git', lastDeploymentStatus: 'running' },
+										{ id: `${project.id}-s2`, projectId: project.id, name: 'worker', slug: 'worker', kind: 'folder', lastDeploymentStatus: 'running' },
+									] as ProjectService[])
+								: services.filter((s) => s.projectId === project.id);
 						return (
 							<section key={project.id} className="space-y-3.5">
-								{/* Easypanel-style Project Header: name [📁] [⚙] [+] [◫] */}
+								{/* Easypanel-style Project Header */}
 								<div className="flex items-center justify-between gap-3 border-b border-(--border)/12 pb-2.5">
 									<div className="flex items-center gap-2 min-w-0">
-										<h2 className="text-base font-bold tracking-tight text-(--text) truncate">{project.name}</h2>
+										<Heading as="h2" size="sm" truncate>
+											{project.name}
+										</Heading>
 										<div className="flex items-center gap-0.5">
-											<button type="button" title="Project Files" onClick={() => setFilesProjectId(project.id)} className={projectIconBtn}>
+											<Button size="icon-xs" variant="secondary" ghost title="Project Files" onClick={() => openProjectFiles(project)}>
 												<Folder className="h-4 w-4" strokeWidth={1.75} />
-											</button>
-											<button
-												type="button"
+											</Button>
+											<Button
+												size="icon-xs"
+												variant="secondary"
+												ghost
 												title="Project Settings & Visibility"
 												onClick={() => void openProjectSettings(project)}
-												className={projectIconBtn}
 											>
 												<Settings className="h-4 w-4" strokeWidth={1.75} />
-											</button>
-											<button type="button" title="Add Service" onClick={() => openAddService(project, 'choose')} className={projectIconBtn}>
+											</Button>
+											<Button size="icon-xs" variant="secondary" ghost title="Add Service" onClick={() => openAddService(project, 'choose')}>
 												<Plus className="h-4 w-4" strokeWidth={1.9} />
-											</button>
+											</Button>
 										</div>
 									</div>
 									<span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-mono text-(--text-muted)/75">
@@ -1720,33 +1956,39 @@ export function ProjectsSection({
 
 								{/* Compact Easypanel-style Service Tiles */}
 								{projectServices.length === 0 ? (
-									<button
-										type="button"
-										onClick={() => openAddService(project, 'choose')}
-										className="inline-flex cursor-pointer items-center gap-2 rounded-2xl border border-dashed border-(--border)/20 px-4 py-3 text-xs font-medium text-(--text-muted) transition hover:border-(--accent)/50 hover:text-(--text)"
-									>
+									<Button size="sm" variant="outline" borderVariant="dashed" onClick={() => openAddService(project, 'choose')}>
 										<Plus className="h-3.5 w-3.5 text-(--accent)" /> Add service
-									</button>
+									</Button>
 								) : (
 									<div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
 										{projectServices.map((svc) => {
 											const primaryDomain = (svc.domains || []).find((d) => d.enabled);
+											const serviceHref = formatPanelRoute({ kind: 'service', projectSlug: project.slug, serviceSlug: svc.slug, tab: 'overview' });
 											return (
-												<button
+												<a
 													key={svc.id}
-													type="button"
-													onClick={() => setSelectedServiceId(svc.id)}
-													className="group flex cursor-pointer items-center justify-between gap-3 rounded-2xl border border-(--border)/10 bg-(--foreground)/55 px-4 py-3.5 text-left transition hover:border-(--accent)/45 hover:bg-(--foreground)/80"
+													href={serviceHref}
+													onClick={(e) => {
+														if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+															e.preventDefault();
+															openService(project, svc);
+														}
+													}}
+													className="block w-full cursor-pointer text-left no-underline"
 												>
-													<div className="min-w-0">
-														<div className="truncate text-sm font-bold text-(--text)">{svc.name}</div>
-														<div className="mt-0.5 flex items-center gap-1.5 text-xs text-(--text-muted) truncate">
-															<span>{serviceSubtitle(svc)}</span>
-															{primaryDomain && <span className="truncate font-mono text-[11px] text-(--accent)">· {primaryDomain.hostname}</span>}
+													<Card interactive size="sm" className="h-full">
+														<div className="flex items-center justify-between gap-3">
+															<div className="min-w-0">
+																<div className="truncate text-sm font-bold text-(--text)">{svc.name}</div>
+																<div className="mt-0.5 flex items-center gap-1.5 text-xs text-(--text-muted) truncate">
+																	<span>{serviceSubtitle(svc)}</span>
+																	{primaryDomain && <span className="truncate font-mono text-[11px] text-(--accent)">· {primaryDomain.hostname}</span>}
+																</div>
+															</div>
+															<StatusDot status={svc.lastDeploymentStatus} />
 														</div>
-													</div>
-													<StatusDot status={svc.lastDeploymentStatus} />
-												</button>
+													</Card>
+												</a>
 											);
 										})}
 									</div>
@@ -1755,7 +1997,7 @@ export function ProjectsSection({
 						);
 					})}
 				</div>
-			)}
+			</LoadingState>
 
 			{/* Create Project Modal */}
 			<Modal
@@ -1766,48 +2008,39 @@ export function ProjectsSection({
 				size="lg"
 			>
 				<form onSubmit={handleCreateProject} className="space-y-4">
-					<div className="rounded-2xl border border-(--border)/12 bg-(--background)/40 p-4 space-y-4">
-						<div className="space-y-1.5">
-							<label htmlFor="new-proj-name" className="text-xs font-semibold text-(--text-muted)">
-								Project Name <span className="text-(--accent)">*</span>
-							</label>
-							<Input
-								id="new-proj-name"
-								required
-								autoFocus
-								autoCorrect="off"
-								autoCapitalize="none"
-								spellCheck={false}
-								value={projectName}
-								onChange={(e) => setProjectName(e.target.value)}
-								placeholder="e.g. metamorphosis"
-							/>
-						</div>
-						<div className="space-y-1.5">
-							<label htmlFor="new-proj-desc" className="text-xs font-semibold text-(--text-muted)">
-								Description <span className="font-normal opacity-70">(optional)</span>
-							</label>
-							<Input
-								id="new-proj-desc"
-								value={projectDesc}
-								onChange={(e) => setProjectDesc(e.target.value)}
-								placeholder="Short description of what runs in this project"
-							/>
-						</div>
+					<Card variant="recessed" size="sm" className="space-y-4">
+						<Input
+							id="new-proj-name"
+							label="Project Name"
+							required
+							autoFocus
+							autoCorrect="off"
+							autoCapitalize="none"
+							spellCheck={false}
+							value={projectName}
+							onChange={(e) => setProjectName(e.target.value)}
+							placeholder="e.g. metamorphosis"
+						/>
+						<Input
+							id="new-proj-desc"
+							label="Description (optional)"
+							value={projectDesc}
+							onChange={(e) => setProjectDesc(e.target.value)}
+							placeholder="Short description of what runs in this project"
+						/>
 						{projectName.trim() && (
-							<div className="flex items-center gap-2 rounded-xl border border-(--accent)/20 bg-(--accent)/5 px-3 py-2 text-xs font-mono text-(--text-muted)">
-								<Network className="h-3.5 w-3.5 shrink-0 text-(--accent)" />
-								<span>
+							<Alert variant="primary" size="sm" icon={<Network className="h-3.5 w-3.5" />}>
+								<span className="font-mono text-xs">
 									Shared network: <strong className="text-(--accent)">{projectNetworkName(slugifyProjectName(projectName))}</strong>
 								</span>
-							</div>
+							</Alert>
 						)}
-					</div>
+					</Card>
 					<div className="flex justify-end gap-2 pt-1">
-						<Button type="button" size="sm" variant="ghost" className="rounded-full" onClick={() => setShowCreateProject(false)}>
+						<Button type="button" size="sm" ghost shape="pill" onClick={() => setShowCreateProject(false)}>
 							Cancel
 						</Button>
-						<Button type="submit" size="sm" className="rounded-full" loading={creatingProject}>
+						<Button type="submit" size="sm" shape="pill" loading={creatingProject}>
 							Create Project
 						</Button>
 					</div>
@@ -1824,26 +2057,14 @@ export function ProjectsSection({
 			>
 				{settingsProject && (
 					<form onSubmit={handleSaveProjectSettings} className="space-y-4">
-						<div className="rounded-2xl border border-(--border)/12 bg-(--background)/40 p-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
-							<div className="space-y-1.5">
-								<label htmlFor="edit-proj-name" className="text-xs font-semibold text-(--text-muted)">
-									Project Name <span className="text-(--accent)">*</span>
-								</label>
-								<Input id="edit-proj-name" required value={editProjName} onChange={(e) => setEditProjName(e.target.value)} placeholder="Project name" />
+						<Card variant="recessed" size="sm">
+							<div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+								<Input id="edit-proj-name" label="Project Name" required value={editProjName} onChange={(e) => setEditProjName(e.target.value)} placeholder="Project name" />
+								<Input id="edit-proj-desc" label="Description" value={editProjDesc} onChange={(e) => setEditProjDesc(e.target.value)} placeholder="Optional description" />
 							</div>
-							<div className="space-y-1.5">
-								<label htmlFor="edit-proj-desc" className="text-xs font-semibold text-(--text-muted)">
-									Description
-								</label>
-								<Input id="edit-proj-desc" value={editProjDesc} onChange={(e) => setEditProjDesc(e.target.value)} placeholder="Optional description" />
-							</div>
-						</div>
+						</Card>
 
-						<div className="rounded-2xl border border-(--border)/12 bg-(--background)/40 p-4 space-y-3">
-							<div>
-								<div className="text-xs font-bold text-(--text)">Project Visibility</div>
-								<p className="text-[11px] text-(--text-muted) mt-0.5">Choose who can see this project (Yes / No).</p>
-							</div>
+						<Card variant="recessed" size="sm" title="Project Visibility" description="Choose who can see this project (Yes / No).">
 							<div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
 								{panelUsers
 									.filter((u) => u.role === 'owner' || u.role === 'admin')
@@ -1880,6 +2101,7 @@ export function ProjectsSection({
 								<div className="pt-2 space-y-2">
 									<div className="flex gap-2">
 										<Input
+											size="sm"
 											value={newPulseUsername}
 											onChange={(e) => setNewPulseUsername(e.target.value)}
 											onKeyDown={(e) => {
@@ -1896,13 +2118,14 @@ export function ProjectsSection({
 											autoCapitalize="none"
 											spellCheck={false}
 											placeholder="Allow Pulse username (e.g. teammate)"
-											className="h-9 text-xs"
+											className="flex-1"
 										/>
 										<Button
 											type="button"
 											size="sm"
 											variant="secondary"
-											className="shrink-0 rounded-full"
+											shape="pill"
+											className="shrink-0"
 											onClick={() => {
 												const clean = newPulseUsername.trim().toLowerCase().replace(/^@/, '');
 												if (clean && !editAllowedPulseUsers.includes(clean)) {
@@ -1919,30 +2142,32 @@ export function ProjectsSection({
 											{editAllowedPulseUsers.map((uname) => (
 												<div key={uname} className="flex items-center justify-between py-2 text-xs">
 													<span className="font-mono text-(--text)">@{uname} · Pulse</span>
-													<button
+													<Button
 														type="button"
+														size="xs"
+														variant="danger"
+														ghost
 														onClick={() => setEditAllowedPulseUsers((prev) => prev.filter((x) => x !== uname))}
-														className="cursor-pointer text-[11px] font-medium text-[var(--accent-red)] hover:underline"
 													>
 														Remove
-													</button>
+													</Button>
 												</div>
 											))}
 										</div>
 									)}
 								</div>
 							</div>
-						</div>
+						</Card>
 
 						<div className="flex items-center justify-between border-t border-(--border)/12 pt-4">
-							<Button type="button" size="sm" variant="danger" className="rounded-full" onClick={() => void handleDeleteProject(settingsProject)}>
+							<Button type="button" size="sm" variant="danger" shape="pill" onClick={() => void handleDeleteProject(settingsProject)}>
 								<Trash2 className="h-3.5 w-3.5" /> Delete Project
 							</Button>
 							<div className="flex gap-2">
-								<Button type="button" size="sm" variant="ghost" className="rounded-full" onClick={() => setSettingsProject(null)}>
+								<Button type="button" size="sm" ghost shape="pill" onClick={() => setSettingsProject(null)}>
 									Cancel
 								</Button>
-								<Button type="submit" size="sm" className="rounded-full" loading={savingProjSettings}>
+								<Button type="submit" size="sm" shape="pill" loading={savingProjSettings}>
 									Save Changes
 								</Button>
 							</div>
@@ -1971,17 +2196,17 @@ export function ProjectsSection({
 				{createServiceProject && (
 					<div className="space-y-4">
 						{serviceKindTab === 'choose' ? (
-							<div className="space-y-4">
-								<div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-									{/* App tile */}
-									<button
-										type="button"
-										onClick={() => {
-											setSvcPreset('custom');
-											setServiceKindTab('github');
-										}}
-										className="group flex cursor-pointer flex-col items-start justify-between gap-3 rounded-2xl border border-(--border)/12 bg-(--background)/45 p-4 text-left transition hover:border-(--accent)/50 hover:bg-(--foreground)/65"
-									>
+							<div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+								{/* App tile */}
+								<button
+									type="button"
+									onClick={() => {
+										setSvcPreset('custom');
+										setServiceKindTab('github');
+									}}
+									className="block w-full cursor-pointer text-left"
+								>
+									<Card interactive size="sm" className="h-full flex flex-col justify-between gap-3">
 										<div className="flex h-10 w-10 items-center justify-center rounded-xl border border-(--accent)/25 bg-(--accent)/12 text-(--accent)">
 											<Rocket className="h-5 w-5" />
 										</div>
@@ -1989,16 +2214,13 @@ export function ProjectsSection({
 											<div className="font-bold text-sm text-(--text)">App</div>
 											<div className="text-[11px] text-(--text-muted) mt-0.5">GitHub, Upload, Image, Git</div>
 										</div>
-									</button>
+									</Card>
+								</button>
 
-									{/* Database tiles (MySQL, MariaDB, Postgres, Mongo, Redis) */}
-									{SERVICE_TEMPLATES.map((tpl) => (
-										<button
-											key={tpl.preset}
-											type="button"
-											onClick={() => applyTemplate(tpl)}
-											className="group flex cursor-pointer flex-col items-start justify-between gap-3 rounded-2xl border border-(--border)/12 bg-(--background)/45 p-4 text-left transition hover:border-(--accent)/50 hover:bg-(--foreground)/65"
-										>
+								{/* Database tiles */}
+								{SERVICE_TEMPLATES.map((tpl) => (
+									<button key={tpl.preset} type="button" onClick={() => applyTemplate(tpl)} className="block w-full cursor-pointer text-left">
+										<Card interactive size="sm" className="h-full flex flex-col justify-between gap-3">
 											<div className="flex w-full items-center justify-between gap-2">
 												<div className={`flex h-10 w-10 items-center justify-center rounded-xl border ${tpl.accentClass}`}>
 													<Database className="h-5 w-5" />
@@ -2009,19 +2231,21 @@ export function ProjectsSection({
 												<div className="font-bold text-sm text-(--text)">{tpl.shortLabel}</div>
 												<div className="text-[11px] text-(--text-muted) mt-0.5 line-clamp-1">{tpl.subtitle}</div>
 											</div>
-										</button>
-									))}
+										</Card>
+									</button>
+								))}
 
-									{/* Compose tile */}
-									<button
-										type="button"
-										onClick={() => {
-											setSvcPreset('custom');
-											setInlineFormat('compose');
-											setServiceKindTab('inline');
-										}}
-										className="group flex cursor-pointer flex-col items-start justify-between gap-3 rounded-2xl border border-(--border)/12 bg-(--background)/45 p-4 text-left transition hover:border-(--accent)/50 hover:bg-(--foreground)/65"
-									>
+								{/* Compose tile */}
+								<button
+									type="button"
+									onClick={() => {
+										setSvcPreset('custom');
+										setInlineFormat('compose');
+										setServiceKindTab('inline');
+									}}
+									className="block w-full cursor-pointer text-left"
+								>
+									<Card interactive size="sm" className="h-full flex flex-col justify-between gap-3">
 										<div className="flex h-10 w-10 items-center justify-center rounded-xl border border-indigo-500/25 bg-indigo-500/10 text-indigo-400">
 											<FileCode2 className="h-5 w-5" />
 										</div>
@@ -2029,8 +2253,8 @@ export function ProjectsSection({
 											<div className="font-bold text-sm text-(--text)">Compose</div>
 											<div className="text-[11px] text-(--text-muted) mt-0.5">Multi-container YAML</div>
 										</div>
-									</button>
-								</div>
+									</Card>
+								</button>
 							</div>
 						) : serviceKindTab === 'database' ? (
 							(() => {
@@ -2040,45 +2264,32 @@ export function ProjectsSection({
 								return (
 									<form onSubmit={handleCreateService} className="space-y-4">
 										<div className="flex items-center justify-between gap-2">
-											<button
-												type="button"
-												onClick={() => setServiceKindTab('choose')}
-												className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-(--text-muted) transition hover:text-(--text)"
-											>
+											<Button type="button" size="xs" variant="secondary" ghost onClick={() => setServiceKindTab('choose')}>
 												<ArrowLeft className="h-3.5 w-3.5" /> All Service Types
-											</button>
+											</Button>
 											<span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${activeTpl.accentClass}`}>
 												<Database className="h-3 w-3" /> {activeTpl.label} · :{activeTpl.internalPort}
 											</span>
 										</div>
 
-										<div className="rounded-2xl border border-(--border)/12 bg-(--background)/40 p-4 space-y-4">
+										<Card variant="recessed" size="sm">
 											<div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-												<div className="space-y-1.5">
-													<label htmlFor="new-db-name" className="text-xs font-semibold text-(--text-muted)">
-														Service Name <span className="text-(--accent)">*</span>
-													</label>
-													<Input
-														id="new-db-name"
-														required
-														autoFocus
-														autoCorrect="off"
-														autoCapitalize="none"
-														spellCheck={false}
-														value={svcName}
-														onChange={(e) => setSvcName(e.target.value)}
-														placeholder={activeTpl.defaultName}
-														className="font-mono"
-													/>
-												</div>
+												<Input
+													id="new-db-name"
+													label="Service Name"
+													required
+													autoFocus
+													autoCorrect="off"
+													autoCapitalize="none"
+													spellCheck={false}
+													value={svcName}
+													onChange={(e) => setSvcName(e.target.value)}
+													placeholder={activeTpl.defaultName}
+													className="font-mono"
+												/>
 												<div className="space-y-1.5">
 													<label className="text-xs font-semibold text-(--text-muted)">Version / Image</label>
-													<Selector
-														value={svcImage}
-														onChange={setSvcImage}
-														options={activeTpl.imageOptions}
-														toggleClassName="font-mono"
-													/>
+													<Selector value={svcImage} onChange={setSvcImage} options={activeTpl.imageOptions} toggleClassName="font-mono" />
 												</div>
 												<div className="space-y-1.5">
 													<label className="text-xs font-semibold text-(--text-muted)">Restart Policy</label>
@@ -2094,46 +2305,44 @@ export function ProjectsSection({
 													/>
 												</div>
 											</div>
-										</div>
+										</Card>
 
 										{/* Credentials card */}
 										{svcInitialEnv.length > 0 && (
-											<div className="rounded-2xl border border-(--border)/12 bg-(--background)/40 p-4 space-y-3">
-												<div className="flex flex-wrap items-center justify-between gap-2">
-													<div>
-														<div className="text-xs font-bold text-(--text)">Credentials &amp; Initial Config</div>
-														<div className="text-[11px] text-(--text-muted)">Stored encrypted in this service&apos;s Environment tab.</div>
-													</div>
-													<div className="flex items-center gap-2">
-														<button
-															type="button"
-															onClick={() => setShowDbPasswords((v) => !v)}
-															className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-(--border)/15 bg-(--background)/60 px-2.5 py-1 text-[11px] font-medium text-(--text-muted) transition hover:text-(--text)"
-														>
+											<Card
+												variant="recessed"
+												size="sm"
+												title="Credentials & Initial Config"
+												description="Stored encrypted in this service's Environment tab."
+												headerActions={
+													<div className="flex items-center gap-1.5">
+														<Button type="button" size="xs" variant="secondary" shape="pill" onClick={() => setShowDbPasswords((v) => !v)}>
 															{showDbPasswords ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
 															{showDbPasswords ? 'Hide' : 'Show'}
-														</button>
-														<button
+														</Button>
+														<Button
 															type="button"
+															size="xs"
+															variant="secondary"
+															shape="pill"
 															onClick={() => {
 																const pw = generateStrongPassword(20);
 																setSvcInitialEnv((prev) => prev.map((it) => (it.secret ? { ...it, value: pw } : it)));
 															}}
-															className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-(--border)/15 bg-(--background)/60 px-2.5 py-1 text-[11px] font-medium text-(--accent) transition hover:border-(--accent)/45"
 														>
 															<RefreshCw className="h-3 w-3" /> Regenerate Password
-														</button>
+														</Button>
 													</div>
-												</div>
-
-												<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-													{svcInitialEnv.map((env, idx) => (
-														<div key={env.key} className="space-y-1">
-															<label htmlFor={`db-env-${idx}`} className="text-[11px] font-mono font-semibold text-(--text-muted)">
-																{env.key}
-															</label>
+												}
+											>
+												<div className="space-y-3">
+													<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+														{svcInitialEnv.map((env, idx) => (
 															<Input
+																key={env.key}
 																id={`db-env-${idx}`}
+																label={<span className="font-mono text-[11px]">{env.key}</span>}
+																size="sm"
 																type={env.secret && !showDbPasswords ? 'password' : 'text'}
 																autoComplete="off"
 																autoCorrect="off"
@@ -2141,30 +2350,27 @@ export function ProjectsSection({
 																spellCheck={false}
 																value={env.value}
 																onChange={(e) => setSvcInitialEnv((prev) => prev.map((it, i) => (i === idx ? { ...it, value: e.target.value } : it)))}
-																className="h-9 font-mono text-xs"
+																className="font-mono text-xs"
 															/>
-														</div>
-													))}
-												</div>
-
-												{/* Internal Connection String Preview */}
-												<div className="flex items-center justify-between gap-2 rounded-xl border border-(--accent)/20 bg-(--accent)/8 px-3 py-2 text-xs font-mono">
-													<div className="min-w-0 truncate text-(--text)">
-														<span className="text-(--text-muted) mr-2">Internal URL:</span>
-														<span>{showDbPasswords ? connUrl : connUrl.replace(/:([^:@]+)@/, ':••••••••@')}</span>
+														))}
 													</div>
-													<button
-														type="button"
-														onClick={() => {
-															void navigator.clipboard.writeText(connUrl);
-															notify('ok', 'Copied internal connection URL');
-														}}
-														className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-(--accent)/30 bg-(--background)/70 px-2.5 py-1 text-[11px] font-sans font-semibold text-(--accent) transition hover:bg-(--background)"
+
+													<Alert
+														variant="primary"
+														size="sm"
+														action={
+															<Button type="button" size="xs" variant="copy" shape="pill" copyValue={connUrl} toastTitle="Copied internal connection URL">
+																Copy
+															</Button>
+														}
 													>
-														<Copy className="h-3 w-3" /> Copy
-													</button>
+														<span className="font-mono text-xs break-all">
+															<span className="text-(--text-muted) mr-2">Internal URL:</span>
+															{showDbPasswords ? connUrl : connUrl.replace(/:([^:@]+)@/, ':••••••••@')}
+														</span>
+													</Alert>
 												</div>
-											</div>
+											</Card>
 										)}
 
 										<div className="space-y-3">
@@ -2177,20 +2383,18 @@ export function ProjectsSection({
 												<div className="shrink-0">
 													<Toggle checked={svcDeployNow} onCheckedChange={setSvcDeployNow} label="Start immediately" className="w-auto gap-2.5" />
 												</div>
-												<span className="inline-flex items-center gap-1.5 rounded-full border border-(--border)/15 bg-(--background)/55 px-2.5 py-1 text-[11px] font-mono text-(--text-muted)">
-													<Network className="h-3 w-3 text-(--accent)" />
-													<span>DNS:</span>
-													<strong className="text-(--accent)">
-														{dbHost}:{activeTpl.internalPort}
-													</strong>
-												</span>
+												<Badge variant="muted" size="sm" icon={<Network className="h-3 w-3 text-(--accent)" />}>
+													<span className="font-mono">
+														DNS: {dbHost}:{activeTpl.internalPort}
+													</span>
+												</Badge>
 											</div>
 											<div className="flex items-center gap-2">
 												<Button
 													type="button"
 													size="sm"
-													variant="ghost"
-													className="rounded-full"
+													ghost
+													shape="pill"
 													onClick={() => {
 														setCreateServiceProject(null);
 														resetServiceForm();
@@ -2198,7 +2402,7 @@ export function ProjectsSection({
 												>
 													Cancel
 												</Button>
-												<Button type="submit" size="sm" className="rounded-full" loading={creatingService}>
+												<Button type="submit" size="sm" shape="pill" loading={creatingService}>
 													<Database className="h-3.5 w-3.5" /> Create {activeTpl.shortLabel}
 												</Button>
 											</div>
@@ -2209,61 +2413,38 @@ export function ProjectsSection({
 						) : (
 							<>
 								<div className="flex flex-wrap items-center justify-between gap-2">
-									<button
-										type="button"
-										onClick={() => setServiceKindTab('choose')}
-										className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-(--text-muted) transition hover:text-(--text)"
-									>
+									<Button type="button" size="xs" variant="secondary" ghost onClick={() => setServiceKindTab('choose')}>
 										<ArrowLeft className="h-3.5 w-3.5" /> All Service Types
-									</button>
+									</Button>
 								</div>
 
 								{/* Segmented source selector (Easypanel-aligned) */}
-								<div role="tablist" aria-label="Service source type" className="grid grid-cols-2 sm:grid-cols-5 gap-1 rounded-2xl border border-(--border)/12 bg-(--background)/55 p-1">
-									{(
-										[
-											{ id: 'github', label: 'GitHub', icon: GitBranch },
-											{ id: 'folder', label: 'Upload', icon: Upload },
-											{ id: 'image', label: 'Docker Image', icon: Box },
-											{ id: 'git', label: 'Git', icon: Link2 },
-											{ id: 'inline', label: 'Dockerfile', icon: FileCode2 },
-										] as const
-									).map((t) => {
-										const Icon = t.icon;
-										const active = serviceKindTab === t.id;
-										return (
-											<button
-												key={t.id}
-												type="button"
-												role="tab"
-												aria-selected={active}
-												onClick={() => {
-													setServiceKindTab(t.id);
-													if (t.id === 'folder') setSvcDeployNow(false);
-												}}
-												className={`inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-semibold transition whitespace-nowrap ${
-													active
-														? 'bg-(--accent) text-white shadow-sm'
-														: 'text-(--text-muted) hover:bg-(--foreground)/50 hover:text-(--text)'
-												}`}
-											>
-												<Icon className="h-3.5 w-3.5 shrink-0" />
-												<span>{t.label}</span>
-											</button>
-										);
-									})}
-								</div>
+								<Tabs
+									variant="primary"
+									size="sm"
+									fullWidth
+									ariaLabel="Service source type"
+									activeTab={serviceKindTab}
+									onChange={(id) => {
+										setServiceKindTab(id as typeof serviceKindTab);
+										if (id === 'folder') setSvcDeployNow(false);
+									}}
+									tabs={[
+										{ id: 'github', label: 'GitHub', icon: <GitBranch className="h-3.5 w-3.5" /> },
+										{ id: 'folder', label: 'Upload', icon: <Upload className="h-3.5 w-3.5" /> },
+										{ id: 'image', label: 'Docker Image', icon: <Box className="h-3.5 w-3.5" /> },
+										{ id: 'git', label: 'Git', icon: <Link2 className="h-3.5 w-3.5" /> },
+										{ id: 'inline', label: 'Dockerfile', icon: <FileCode2 className="h-3.5 w-3.5" /> },
+									]}
+								/>
 
 								<form onSubmit={handleCreateService} className="space-y-4">
-								{/* Identity & Source card */}
-								<div className="rounded-2xl border border-(--border)/12 bg-(--background)/40 p-4 space-y-4">
-									<div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-										<div className="space-y-1.5">
-											<label htmlFor="new-svc-name" className="text-xs font-semibold text-(--text-muted)">
-												Service Name <span className="text-(--accent)">*</span>
-											</label>
+									{/* Identity & Source card */}
+									<Card variant="recessed" size="sm" className="space-y-4">
+										<div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
 											<Input
 												id="new-svc-name"
+												label="Service Name"
 												required
 												autoFocus
 												autoCorrect="off"
@@ -2281,56 +2462,236 @@ export function ProjectsSection({
 																: 'e.g. postgres, redis, asf'
 												}
 											/>
-										</div>
 
-										<div className="space-y-1.5">
-											<label className="text-xs font-semibold text-(--text-muted)">Restart Policy</label>
-											<Selector
-												value={svcRestartPolicy}
-												onChange={(v) => setSvcRestartPolicy(v as 'no' | 'always' | 'unless-stopped' | 'on-failure')}
-												options={[
-													{ value: 'unless-stopped', label: 'unless-stopped', hint: 'recommended' },
-													{ value: 'always', label: 'always' },
-													{ value: 'on-failure', label: 'on-failure' },
-													{ value: 'no', label: 'no', hint: 'manual' },
-												]}
-											/>
-										</div>
+											<div className="space-y-1.5">
+												<label className="text-xs font-semibold text-(--text-muted)">Restart Policy</label>
+												<Selector
+													value={svcRestartPolicy}
+													onChange={(v) => setSvcRestartPolicy(v as 'no' | 'always' | 'unless-stopped' | 'on-failure')}
+													options={[
+														{ value: 'unless-stopped', label: 'unless-stopped', hint: 'recommended' },
+														{ value: 'always', label: 'always' },
+														{ value: 'on-failure', label: 'on-failure' },
+														{ value: 'no', label: 'no', hint: 'manual' },
+													]}
+												/>
+											</div>
 
-										{serviceKindTab === 'github' ? (
-											<>
-												<div className="space-y-1.5 sm:col-span-2">
-													<div className="flex items-center justify-between gap-2">
-														<label htmlFor="new-svc-repo" className="text-xs font-semibold text-(--text-muted)">
-															Repository <span className="text-(--accent)">*</span>
-														</label>
-														<div className="flex items-center gap-2.5">
+											{serviceKindTab === 'github' ? (
+												<>
+													<div className="space-y-1.5 sm:col-span-2">
+														<div className="flex items-center justify-between gap-2">
+															<label htmlFor="new-svc-repo" className="text-xs font-semibold text-(--text-muted)">
+																Repository <span className="text-(--accent)">*</span>
+															</label>
+															<div className="flex items-center gap-2.5">
+																{hasDefaultGitToken ? (
+																	<>
+																		<button
+																			type="button"
+																			onClick={() => void fetchModalGitHubRepos()}
+																			disabled={modalLoadingRepos}
+																			className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-(--text-muted) hover:text-(--accent)"
+																		>
+																			<RefreshCw className={`h-3 w-3 ${modalLoadingRepos ? 'animate-spin' : ''}`} /> Refresh
+																		</button>
+																		<button
+																			type="button"
+																			onClick={() => setModalManualRepo((v) => !v)}
+																			className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-(--accent) hover:underline"
+																		>
+																			{modalManualRepo ? (
+																				<>
+																					<Sparkles className="h-3 w-3" /> Pick from GitHub
+																				</>
+																			) : (
+																				<>
+																					<Pencil className="h-3 w-3" /> Type manually
+																				</>
+																			)}
+																		</button>
+																	</>
+																) : (
+																	canOpenServerSettings &&
+																	onOpenServerSettings && (
+																		<button
+																			type="button"
+																			onClick={() => {
+																				setCreateServiceProject(null);
+																				resetServiceForm();
+																				onOpenServerSettings();
+																			}}
+																			className="cursor-pointer text-[11px] font-medium text-(--accent) hover:underline"
+																		>
+																			Configure Panel PAT →
+																		</button>
+																	)
+																)}
+															</div>
+														</div>
+														{hasDefaultGitToken && !modalManualRepo && modalGhRepos.length > 0 ? (
+															<Selector
+																searchable
+																required
+																value={parseGitHubSlug(svcRepoUrl) || ''}
+																onChange={(slug) => {
+																	const found = modalGhRepos.find((r) => r.fullName === slug);
+																	setSvcRepoUrl(found ? found.cloneUrl : toGitHubCloneUrl(slug));
+																	if (found?.defaultBranch) setSvcBranch(found.defaultBranch);
+																	if (!svcName.trim() && found?.name) setSvcName(found.name);
+																}}
+																options={modalGhRepos.map((r) => ({
+																	value: r.fullName,
+																	label: r.fullName,
+																	hint: r.defaultBranch,
+																	badge: r.private ? (
+																		<Badge variant="muted" size="sm" icon={<Lock className="h-2.5 w-2.5" />}>
+																			Private
+																		</Badge>
+																	) : undefined,
+																}))}
+																placeholder={modalLoadingRepos ? 'Loading GitHub repositories...' : 'Select a GitHub repository...'}
+																toggleClassName="font-mono"
+															/>
+														) : (
+															<Input
+																id="new-svc-repo"
+																required
+																loading={modalLoadingRepos}
+																autoCorrect="off"
+																autoCapitalize="none"
+																spellCheck={false}
+																value={parseGitHubSlug(svcRepoUrl) || svcRepoUrl}
+																onChange={(e) => setSvcRepoUrl(e.target.value)}
+																placeholder="owner/repository (e.g. Xernerx/suite)"
+																className="font-mono"
+															/>
+														)}
+													</div>
+
+													{parseGitHubSlug(svcRepoUrl) && (
+														<div className="sm:col-span-2">
+															<Alert
+																variant="primary"
+																size="sm"
+																icon={<Info className="h-3.5 w-3.5" />}
+																action={
+																	hasDefaultGitToken ? (
+																		<Badge variant="green" size="sm">
+																			Panel PAT active
+																		</Badge>
+																	) : (
+																		<span className="text-[11px] text-(--text-muted)">Public repo (or set Panel PAT for private)</span>
+																	)
+																}
+															>
+																<span className="font-mono text-xs">
+																	<span className="text-(--text-muted)">github.com / </span>
+																	<strong>{parseGitHubSlug(svcRepoUrl)}</strong>
+																</span>
+															</Alert>
+														</div>
+													)}
+
+													<div className="space-y-1.5">
+														<div className="flex items-center justify-between gap-2">
+															<label htmlFor="new-svc-branch" className="text-xs font-semibold text-(--text-muted)">
+																Branch <span className="text-(--accent)">*</span>
+															</label>
+															{modalGhBranches.length > 0 && (
+																<button
+																	type="button"
+																	onClick={() => setModalManualBranch((v) => !v)}
+																	className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-(--accent) hover:underline"
+																>
+																	{modalManualBranch ? (
+																		<>
+																			<Sparkles className="h-3 w-3" /> Pick branch
+																		</>
+																	) : (
+																		<>
+																			<Pencil className="h-3 w-3" /> Custom ref
+																		</>
+																	)}
+																</button>
+															)}
+														</div>
+														{!modalManualBranch && modalGhBranches.length > 0 ? (
+															<Selector
+																searchable
+																value={svcBranch.replace(/^refs\/heads\//i, '')}
+																onChange={(b) => setSvcBranch(b)}
+																options={modalGhBranches.map((b) => ({
+																	value: b.name,
+																	label: b.name,
+																	hint: b.protected ? 'protected' : undefined,
+																}))}
+																placeholder="Select branch"
+																toggleClassName="font-mono"
+															/>
+														) : (
+															<Input
+																id="new-svc-branch"
+																required
+																loading={modalLoadingBranches}
+																autoCorrect="off"
+																autoCapitalize="none"
+																spellCheck={false}
+																value={svcBranch}
+																onChange={(e) => setSvcBranch(e.target.value)}
+																placeholder="main"
+																className="font-mono"
+															/>
+														)}
+														<p className="text-[11px] text-(--text-muted)">This has to be a valid branch in your repo</p>
+													</div>
+
+													<div className="space-y-1.5">
+														<Input
+															id="new-svc-rootdir"
+															label="Build Path"
+															autoCorrect="off"
+															autoCapitalize="none"
+															spellCheck={false}
+															value={svcRootDir}
+															onChange={(e) => setSvcRootDir(e.target.value)}
+															placeholder="/"
+															className="font-mono"
+														/>
+														<p className="text-[11px] text-(--text-muted)">This is useful if you have a monorepo</p>
+													</div>
+
+													<div className="space-y-1.5">
+														<label className="text-xs font-semibold text-(--text-muted)">Build Mode</label>
+														<Selector
+															value={svcBuildMode}
+															onChange={(v) => setSvcBuildMode(v as 'auto' | 'compose' | 'dockerfile')}
+															options={[
+																{ value: 'auto', label: 'Auto-detect', hint: 'Compose, Dockerfile, or Runtime' },
+																{ value: 'dockerfile', label: 'Dockerfile', hint: 'Use project Dockerfile' },
+																{ value: 'compose', label: 'Docker Compose', hint: 'Use compose.yml' },
+															]}
+														/>
+													</div>
+
+													<div className="flex items-center pt-4">
+														<Toggle
+															checked={svcCommitStatus}
+															onCheckedChange={setSvcCommitStatus}
+															label="Commit Status"
+															description="Show deploy status on GitHub commits"
+														/>
+													</div>
+												</>
+											) : serviceKindTab === 'git' ? (
+												<>
+													<div className="space-y-1.5 sm:col-span-2">
+														<div className="flex items-center justify-between gap-2">
+															<label htmlFor="new-svc-git-url" className="text-xs font-semibold text-(--text-muted)">
+																Repository URL <span className="text-(--accent)">*</span>
+															</label>
 															{hasDefaultGitToken ? (
-																<>
-																	<button
-																		type="button"
-																		onClick={() => void fetchModalGitHubRepos()}
-																		disabled={modalLoadingRepos}
-																		className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-(--text-muted) hover:text-(--accent)"
-																	>
-																		<RefreshCw className={`h-3 w-3 ${modalLoadingRepos ? 'animate-spin' : ''}`} /> Refresh
-																	</button>
-																	<button
-																		type="button"
-																		onClick={() => setModalManualRepo((v) => !v)}
-																		className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-(--accent) hover:underline"
-																	>
-																		{modalManualRepo ? (
-																			<>
-																				<Sparkles className="h-3 w-3" /> Pick from GitHub
-																			</>
-																		) : (
-																			<>
-																				<Pencil className="h-3 w-3" /> Type manually
-																			</>
-																		)}
-																	</button>
-																</>
+																<span className="text-[11px] font-medium text-[#22c55e]">Panel PAT active</span>
 															) : (
 																canOpenServerSettings &&
 																onOpenServerSettings && (
@@ -2348,203 +2709,22 @@ export function ProjectsSection({
 																)
 															)}
 														</div>
-													</div>
-													{hasDefaultGitToken && !modalManualRepo && modalGhRepos.length > 0 ? (
-														<Selector
-															searchable
+														<Input
+															id="new-svc-git-url"
 															required
-															value={parseGitHubSlug(svcRepoUrl) || ''}
-															onChange={(slug) => {
-																const found = modalGhRepos.find((r) => r.fullName === slug);
-																setSvcRepoUrl(found ? found.cloneUrl : toGitHubCloneUrl(slug));
-																if (found?.defaultBranch) setSvcBranch(found.defaultBranch);
-																if (!svcName.trim() && found?.name) setSvcName(found.name);
-															}}
-															options={modalGhRepos.map((r) => ({
-																value: r.fullName,
-																label: r.fullName,
-																hint: r.defaultBranch,
-																badge: r.private ? (
-																	<span className="inline-flex items-center gap-1 rounded-full bg-(--background)/80 px-2 py-0.5 text-[10px] font-medium text-(--text-muted)">
-																		<Lock className="h-2.5 w-2.5" /> Private
-																	</span>
-																) : undefined,
-															}))}
-															placeholder={modalLoadingRepos ? 'Loading GitHub repositories...' : 'Select a GitHub repository...'}
-															toggleClassName="font-mono"
+															autoCorrect="off"
+															autoCapitalize="none"
+															spellCheck={false}
+															value={svcRepoUrl}
+															onChange={(e) => setSvcRepoUrl(e.target.value)}
+															placeholder="https://gitlab.com/org/repo.git"
+															className="font-mono"
 														/>
-													) : (
-														<div className="relative">
-															<Input
-																id="new-svc-repo"
-																required
-																autoCorrect="off"
-																autoCapitalize="none"
-																spellCheck={false}
-																value={parseGitHubSlug(svcRepoUrl) || svcRepoUrl}
-																onChange={(e) => setSvcRepoUrl(e.target.value)}
-																placeholder="owner/repository (e.g. Xernerx/suite)"
-																className="font-mono pr-9"
-															/>
-															{modalLoadingRepos && <Loader2 className="h-3.5 w-3.5 animate-spin text-(--text-muted) absolute right-3 top-1/2 -translate-y-1/2" />}
-														</div>
-													)}
-												</div>
-
-												{parseGitHubSlug(svcRepoUrl) && (
-													<div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-(--accent)/25 bg-(--accent)/10 px-3.5 py-2 text-xs">
-														<div className="flex items-center gap-2 font-mono text-(--text)">
-															<Info className="h-3.5 w-3.5 shrink-0 text-(--accent)" />
-															<span className="text-(--text-muted)">github.com /</span>
-															<strong>{parseGitHubSlug(svcRepoUrl)}</strong>
-														</div>
-														{hasDefaultGitToken ? (
-															<span className="text-[11px] font-medium text-[#22c55e]">Panel PAT active</span>
-														) : (
-															<span className="text-[11px] text-(--text-muted)">Public repo (or set Panel PAT for private)</span>
-														)}
 													</div>
-												)}
 
-												<div className="space-y-1.5">
-													<div className="flex items-center justify-between gap-2">
-														<label htmlFor="new-svc-branch" className="text-xs font-semibold text-(--text-muted)">
-															Branch <span className="text-(--accent)">*</span>
-														</label>
-														{modalGhBranches.length > 0 && (
-															<button
-																type="button"
-																onClick={() => setModalManualBranch((v) => !v)}
-																className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-(--accent) hover:underline"
-															>
-																{modalManualBranch ? (
-																	<>
-																		<Sparkles className="h-3 w-3" /> Pick branch
-																	</>
-																) : (
-																	<>
-																		<Pencil className="h-3 w-3" /> Custom ref
-																	</>
-																)}
-															</button>
-														)}
-													</div>
-													{!modalManualBranch && modalGhBranches.length > 0 ? (
-														<Selector
-															searchable
-															value={svcBranch.replace(/^refs\/heads\//i, '')}
-															onChange={(b) => setSvcBranch(b)}
-															options={modalGhBranches.map((b) => ({
-																value: b.name,
-																label: b.name,
-																hint: b.protected ? 'protected' : undefined,
-															}))}
-															placeholder="Select branch"
-															toggleClassName="font-mono"
-														/>
-													) : (
-														<div className="relative">
-															<Input
-																id="new-svc-branch"
-																required
-																autoCorrect="off"
-																autoCapitalize="none"
-																spellCheck={false}
-																value={svcBranch}
-																onChange={(e) => setSvcBranch(e.target.value)}
-																placeholder="main"
-																className="font-mono pr-9"
-															/>
-															{modalLoadingBranches && <Loader2 className="h-3.5 w-3.5 animate-spin text-(--text-muted) absolute right-3 top-1/2 -translate-y-1/2" />}
-														</div>
-													)}
-													<p className="text-[11px] text-(--text-muted)">This has to be a valid branch in your repo</p>
-												</div>
-
-												<div className="space-y-1.5">
-													<label htmlFor="new-svc-rootdir" className="text-xs font-semibold text-(--text-muted)">
-														Build Path <span className="text-(--accent)">*</span>
-													</label>
-													<Input
-														id="new-svc-rootdir"
-														autoCorrect="off"
-														autoCapitalize="none"
-														spellCheck={false}
-														value={svcRootDir}
-														onChange={(e) => setSvcRootDir(e.target.value)}
-														placeholder="/"
-														className="font-mono"
-													/>
-													<p className="text-[11px] text-(--text-muted)">This is useful if you have a monorepo</p>
-												</div>
-
-												<div className="space-y-1.5">
-													<label className="text-xs font-semibold text-(--text-muted)">Build Mode</label>
-													<Selector
-														value={svcBuildMode}
-														onChange={(v) => setSvcBuildMode(v as 'auto' | 'compose' | 'dockerfile')}
-														options={[
-															{ value: 'auto', label: 'Auto-detect', hint: 'Compose, Dockerfile, or Runtime' },
-															{ value: 'dockerfile', label: 'Dockerfile', hint: 'Use project Dockerfile' },
-															{ value: 'compose', label: 'Docker Compose', hint: 'Use compose.yml' },
-														]}
-													/>
-												</div>
-
-												<div className="flex items-center pt-4">
-													<Toggle
-														checked={svcCommitStatus}
-														onCheckedChange={setSvcCommitStatus}
-														label="Commit Status"
-														description="Show deploy status on GitHub commits"
-													/>
-												</div>
-											</>
-										) : serviceKindTab === 'git' ? (
-											<>
-												<div className="space-y-1.5 sm:col-span-2">
-													<div className="flex items-center justify-between gap-2">
-														<label htmlFor="new-svc-git-url" className="text-xs font-semibold text-(--text-muted)">
-															Repository URL <span className="text-(--accent)">*</span>
-														</label>
-														{hasDefaultGitToken ? (
-															<span className="text-[11px] font-medium text-[#22c55e]">Panel PAT active</span>
-														) : (
-															canOpenServerSettings &&
-															onOpenServerSettings && (
-																<button
-																	type="button"
-																	onClick={() => {
-																		setCreateServiceProject(null);
-																		resetServiceForm();
-																		onOpenServerSettings();
-																	}}
-																	className="cursor-pointer text-[11px] font-medium text-(--accent) hover:underline"
-																>
-																	Configure Panel PAT →
-																</button>
-															)
-														)}
-													</div>
-													<Input
-														id="new-svc-git-url"
-														required
-														autoCorrect="off"
-														autoCapitalize="none"
-														spellCheck={false}
-														value={svcRepoUrl}
-														onChange={(e) => setSvcRepoUrl(e.target.value)}
-														placeholder="https://gitlab.com/org/repo.git"
-														className="font-mono"
-													/>
-												</div>
-
-												<div className="space-y-1.5">
-													<label htmlFor="new-svc-git-branch" className="text-xs font-semibold text-(--text-muted)">
-														Branch <span className="text-(--accent)">*</span>
-													</label>
 													<Input
 														id="new-svc-git-branch"
+														label="Branch"
 														required
 														autoCorrect="off"
 														autoCapitalize="none"
@@ -2554,14 +2734,10 @@ export function ProjectsSection({
 														placeholder="main"
 														className="font-mono"
 													/>
-												</div>
 
-												<div className="space-y-1.5">
-													<label htmlFor="new-svc-git-path" className="text-xs font-semibold text-(--text-muted)">
-														Build Path
-													</label>
 													<Input
 														id="new-svc-git-path"
+														label="Build Path"
 														autoCorrect="off"
 														autoCapitalize="none"
 														spellCheck={false}
@@ -2570,78 +2746,56 @@ export function ProjectsSection({
 														placeholder="/"
 														className="font-mono"
 													/>
-												</div>
 
-												<div className="space-y-1.5 sm:col-span-2">
-													<label className="text-xs font-semibold text-(--text-muted)">Build Mode</label>
-													<Selector
-														value={svcBuildMode}
-														onChange={(v) => setSvcBuildMode(v as 'auto' | 'compose' | 'dockerfile')}
-														options={[
-															{ value: 'auto', label: 'Auto-detect', hint: 'Compose, Dockerfile, or Runtime' },
-															{ value: 'dockerfile', label: 'Dockerfile', hint: 'Use project Dockerfile' },
-															{ value: 'compose', label: 'Docker Compose', hint: 'Use compose.yml' },
-														]}
-													/>
-												</div>
-											</>
-										) : serviceKindTab === 'inline' ? (
-											<div className="sm:col-span-2 space-y-2.5">
-												<div className="flex items-center justify-between gap-2">
-													<label htmlFor="new-svc-inline-code" className="text-xs font-semibold text-(--text-muted)">
-														{inlineFormat === 'dockerfile' ? 'Dockerfile Contents' : 'docker-compose.yml Contents'} <span className="text-(--accent)">*</span>
-													</label>
-													<div className="inline-flex items-center rounded-full border border-(--border)/15 bg-(--background)/65 p-0.5">
-														<button
-															type="button"
-															onClick={() => setInlineFormat('dockerfile')}
-															className={`cursor-pointer rounded-full px-3 py-1 text-[11px] font-semibold transition ${
-																inlineFormat === 'dockerfile' ? 'bg-(--accent) text-white shadow-xs' : 'text-(--text-muted) hover:text-(--text)'
-															}`}
-														>
-															Dockerfile
-														</button>
-														<button
-															type="button"
-															onClick={() => setInlineFormat('compose')}
-															className={`cursor-pointer rounded-full px-3 py-1 text-[11px] font-semibold transition ${
-																inlineFormat === 'compose' ? 'bg-(--accent) text-white shadow-xs' : 'text-(--text-muted) hover:text-(--text)'
-															}`}
-														>
-															docker-compose.yml
-														</button>
+													<div className="space-y-1.5 sm:col-span-2">
+														<label className="text-xs font-semibold text-(--text-muted)">Build Mode</label>
+														<Selector
+															value={svcBuildMode}
+															onChange={(v) => setSvcBuildMode(v as 'auto' | 'compose' | 'dockerfile')}
+															options={[
+																{ value: 'auto', label: 'Auto-detect', hint: 'Compose, Dockerfile, or Runtime' },
+																{ value: 'dockerfile', label: 'Dockerfile', hint: 'Use project Dockerfile' },
+																{ value: 'compose', label: 'Docker Compose', hint: 'Use compose.yml' },
+															]}
+														/>
 													</div>
+												</>
+											) : serviceKindTab === 'inline' ? (
+												<div className="sm:col-span-2 space-y-2.5">
+													<div className="flex items-center justify-between gap-2">
+														<label htmlFor="new-svc-inline-code" className="text-xs font-semibold text-(--text-muted)">
+															{inlineFormat === 'dockerfile' ? 'Dockerfile Contents' : 'docker-compose.yml Contents'} <span className="text-(--accent)">*</span>
+														</label>
+														<Tabs
+															variant="primary"
+															size="sm"
+															shape="pill"
+															activeTab={inlineFormat}
+															onChange={(id) => setInlineFormat(id as 'dockerfile' | 'compose')}
+															tabs={[
+																{ id: 'dockerfile', label: 'Dockerfile' },
+																{ id: 'compose', label: 'docker-compose.yml' },
+															]}
+														/>
+													</div>
+													<Input
+														id="new-svc-inline-code"
+														variant="textarea"
+														required
+														rows={8}
+														spellCheck={false}
+														value={inlineFormat === 'dockerfile' ? svcInlineDockerfile : svcInlineCompose}
+														onChange={(e) =>
+															inlineFormat === 'dockerfile' ? setSvcInlineDockerfile(e.target.value) : setSvcInlineCompose(e.target.value)
+														}
+														className="font-mono text-xs leading-relaxed"
+													/>
 												</div>
-												{inlineFormat === 'dockerfile' ? (
-													<textarea
-														id="new-svc-inline-code"
-														required
-														value={svcInlineDockerfile}
-														onChange={(e) => setSvcInlineDockerfile(e.target.value)}
-														spellCheck={false}
-														rows={8}
-														className="w-full rounded-2xl border border-(--border)/15 bg-(--background)/70 p-3.5 font-mono text-xs leading-relaxed text-(--text) outline-none transition focus:border-(--accent)/60"
-													/>
-												) : (
-													<textarea
-														id="new-svc-inline-code"
-														required
-														value={svcInlineCompose}
-														onChange={(e) => setSvcInlineCompose(e.target.value)}
-														spellCheck={false}
-														rows={8}
-														className="w-full rounded-2xl border border-(--border)/15 bg-(--background)/70 p-3.5 font-mono text-xs leading-relaxed text-(--text) outline-none transition focus:border-(--accent)/60"
-													/>
-												)}
-											</div>
-										) : serviceKindTab === 'folder' ? (
-											<>
-												<div className="space-y-1.5">
-													<label htmlFor="new-svc-folder-root" className="text-xs font-semibold text-(--text-muted)">
-														Root Directory
-													</label>
+											) : serviceKindTab === 'folder' ? (
+												<>
 													<Input
 														id="new-svc-folder-root"
+														label="Root Directory"
 														autoCorrect="off"
 														autoCapitalize="none"
 														spellCheck={false}
@@ -2650,36 +2804,31 @@ export function ProjectsSection({
 														placeholder="."
 														className="font-mono"
 													/>
-												</div>
-												<div className="space-y-1.5">
-													<label className="text-xs font-semibold text-(--text-muted)">Build Mode</label>
-													<Selector
-														value={svcBuildMode}
-														onChange={(v) => setSvcBuildMode(v as 'auto' | 'compose' | 'dockerfile')}
-														options={[
-															{ value: 'auto', label: 'Auto-detect', hint: 'Compose, Dockerfile, or Runtime' },
-															{ value: 'dockerfile', label: 'Dockerfile', hint: 'Use workspace Dockerfile' },
-															{ value: 'compose', label: 'Docker Compose', hint: 'Use workspace compose.yml' },
-														]}
-													/>
-												</div>
-												<div className="sm:col-span-2 flex items-start gap-2.5 rounded-2xl border border-(--accent)/20 bg-(--accent)/5 px-4 py-3 text-xs text-(--text-muted) leading-relaxed">
-													<FolderPlus className="h-4 w-4 shrink-0 text-(--accent) mt-0.5" />
-													<span>
-														Creates an empty <strong className="text-(--text)">Workspace</strong> folder so you can upload files or a <code>.zip</code> /{' '}
-														<code>.tar.gz</code> archive in the <strong className="text-(--text)">Files</strong> tab. Node.js, Bun, Python, or a{' '}
-														<code>Dockerfile</code> are detected automatically on deploy.
-													</span>
-												</div>
-											</>
-										) : (
-											<>
-												<div className="space-y-1.5">
-													<label htmlFor="new-svc-image" className="text-xs font-semibold text-(--text-muted)">
-														Docker Image <span className="text-(--accent)">*</span>
-													</label>
+													<div className="space-y-1.5">
+														<label className="text-xs font-semibold text-(--text-muted)">Build Mode</label>
+														<Selector
+															value={svcBuildMode}
+															onChange={(v) => setSvcBuildMode(v as 'auto' | 'compose' | 'dockerfile')}
+															options={[
+																{ value: 'auto', label: 'Auto-detect', hint: 'Compose, Dockerfile, or Runtime' },
+																{ value: 'dockerfile', label: 'Dockerfile', hint: 'Use workspace Dockerfile' },
+																{ value: 'compose', label: 'Docker Compose', hint: 'Use workspace compose.yml' },
+															]}
+														/>
+													</div>
+													<div className="sm:col-span-2">
+														<Alert variant="primary" size="sm" icon={<FolderPlus className="h-4 w-4" />}>
+															Creates an empty <strong className="text-(--text)">Workspace</strong> folder so you can upload files or a <code>.zip</code> /{' '}
+															<code>.tar.gz</code> archive in the <strong className="text-(--text)">Files</strong> tab. Node.js, Bun, Python, or a{' '}
+															<code>Dockerfile</code> are detected automatically on deploy.
+														</Alert>
+													</div>
+												</>
+											) : (
+												<>
 													<Input
 														id="new-svc-image"
+														label="Docker Image"
 														required
 														autoCorrect="off"
 														autoCapitalize="none"
@@ -2689,13 +2838,9 @@ export function ProjectsSection({
 														placeholder="e.g. justarchi/archisteamfarm:latest"
 														className="font-mono"
 													/>
-												</div>
-												<div className="space-y-1.5">
-													<label htmlFor="new-svc-cmd" className="text-xs font-semibold text-(--text-muted)">
-														Command Override <span className="font-normal opacity-70">(optional)</span>
-													</label>
 													<Input
 														id="new-svc-cmd"
+														label="Command Override (optional)"
 														autoCorrect="off"
 														autoCapitalize="none"
 														spellCheck={false}
@@ -2704,78 +2849,72 @@ export function ProjectsSection({
 														placeholder="e.g. --port 8080"
 														className="font-mono"
 													/>
-												</div>
-											</>
-										)}
-									</div>
-								</div>
-
-								{!(serviceKindTab === 'inline' && inlineFormat === 'compose') && (
-									<div className="space-y-3">
-										<PortMappingEditor value={svcPorts} onChange={setSvcPorts} />
-										<VolumeMountEditor value={svcVolumes} onChange={setSvcVolumes} />
-									</div>
-								)}
-
-								{svcInitialEnv.length > 0 && (
-									<div className="rounded-2xl border border-(--border)/12 bg-(--background)/40 p-4 space-y-3">
-										<div className="flex items-center justify-between">
-											<div className="text-xs font-bold text-(--text)">Template Environment Variables</div>
-											<Badge variant="muted">{svcInitialEnv.length} vars</Badge>
+												</>
+											)}
 										</div>
-										<div className="grid grid-cols-1 gap-2">
-											{svcInitialEnv.map((env, idx) => (
-												<div key={env.key} className="grid grid-cols-1 sm:grid-cols-[180px_1fr] items-center gap-2">
-													<label htmlFor={`tpl-env-${idx}`} className="text-[11px] font-mono font-semibold text-(--text-muted) truncate">
-														{env.key}
-													</label>
-													<Input
-														id={`tpl-env-${idx}`}
-														value={env.value}
-														onChange={(e) => setSvcInitialEnv((prev) => prev.map((it, i) => (i === idx ? { ...it, value: e.target.value } : it)))}
-														className="h-9 font-mono text-xs"
-													/>
-												</div>
-											))}
-										</div>
-									</div>
-								)}
+									</Card>
 
-								{/* Footer bar */}
-								<div className="flex flex-wrap items-center justify-between gap-3 border-t border-(--border)/12 pt-4">
-									<div className="flex flex-wrap items-center gap-3">
-										{serviceKindTab !== 'folder' && (
-											<div className="shrink-0">
-												<Toggle checked={svcDeployNow} onCheckedChange={setSvcDeployNow} label="Deploy immediately" className="w-auto gap-2.5" />
+									{!(serviceKindTab === 'inline' && inlineFormat === 'compose') && (
+										<div className="space-y-3">
+											<PortMappingEditor value={svcPorts} onChange={setSvcPorts} />
+											<VolumeMountEditor value={svcVolumes} onChange={setSvcVolumes} />
+										</div>
+									)}
+
+									{svcInitialEnv.length > 0 && (
+										<Card variant="recessed" size="sm" title="Template Environment Variables" headerActions={<Badge variant="muted">{svcInitialEnv.length} vars</Badge>}>
+											<div className="grid grid-cols-1 gap-2">
+												{svcInitialEnv.map((env, idx) => (
+													<div key={env.key} className="grid grid-cols-1 sm:grid-cols-[180px_1fr] items-center gap-2">
+														<label htmlFor={`tpl-env-${idx}`} className="text-[11px] font-mono font-semibold text-(--text-muted) truncate">
+															{env.key}
+														</label>
+														<Input
+															id={`tpl-env-${idx}`}
+															size="sm"
+															value={env.value}
+															onChange={(e) => setSvcInitialEnv((prev) => prev.map((it, i) => (i === idx ? { ...it, value: e.target.value } : it)))}
+															className="font-mono text-xs"
+														/>
+													</div>
+												))}
 											</div>
-										)}
-										{svcName.trim() && (
-											<span className="inline-flex items-center gap-1.5 rounded-full border border-(--border)/15 bg-(--background)/55 px-2.5 py-1 text-[11px] font-mono text-(--text-muted)">
-												<Network className="h-3 w-3 text-(--accent)" />
-												<span>DNS:</span>
-												<strong className="text-(--accent)">{slugifyProjectName(svcName)}</strong>
-											</span>
-										)}
+										</Card>
+									)}
+
+									{/* Footer bar */}
+									<div className="flex flex-wrap items-center justify-between gap-3 border-t border-(--border)/12 pt-4">
+										<div className="flex flex-wrap items-center gap-3">
+											{serviceKindTab !== 'folder' && (
+												<div className="shrink-0">
+													<Toggle checked={svcDeployNow} onCheckedChange={setSvcDeployNow} label="Deploy immediately" className="w-auto gap-2.5" />
+												</div>
+											)}
+											{svcName.trim() && (
+												<Badge variant="muted" size="sm" icon={<Network className="h-3 w-3 text-(--accent)" />}>
+													<span className="font-mono">DNS: {slugifyProjectName(svcName)}</span>
+												</Badge>
+											)}
+										</div>
+										<div className="flex items-center gap-2">
+											<Button
+												type="button"
+												size="sm"
+												ghost
+												shape="pill"
+												onClick={() => {
+													setCreateServiceProject(null);
+													resetServiceForm();
+												}}
+											>
+												Cancel
+											</Button>
+											<Button type="submit" size="sm" shape="pill" loading={creatingService}>
+												<Rocket className="h-3.5 w-3.5" /> Create Service
+											</Button>
+										</div>
 									</div>
-									<div className="flex items-center gap-2">
-										<Button
-											type="button"
-											size="sm"
-											variant="ghost"
-											className="rounded-full"
-											onClick={() => {
-												setCreateServiceProject(null);
-												resetServiceForm();
-											}}
-										>
-											Cancel
-										</Button>
-										<Button type="submit" size="sm" className="rounded-full" loading={creatingService}>
-											<Rocket className="h-3.5 w-3.5" /> Create Service
-										</Button>
-									</div>
-								</div>
-							</form>
+								</form>
 							</>
 						)}
 					</div>

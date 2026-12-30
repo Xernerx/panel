@@ -3,8 +3,8 @@
 import React, { useEffect, useId, useState } from 'react';
 import { ArrowRight, Lock, Plus, Trash2 } from 'lucide-react';
 import type { ProjectVolumeMount, VolumeSummary } from '@xernerx/panel-shared';
+import { Button, Card, Input } from '@xernerx/react-ui';
 import { apiFetch } from '../lib/api';
-import { Button, Input } from '@xernerx/react-ui';
 
 export function VolumeMountEditor({ value, onChange }: { value: ProjectVolumeMount[]; onChange: (next: ProjectVolumeMount[]) => void }) {
 	const datalistId = useId();
@@ -35,19 +35,21 @@ export function VolumeMountEditor({ value, onChange }: { value: ProjectVolumeMou
 	};
 
 	return (
-		<div className="rounded-2xl border border-(--border)/12 bg-(--background)/40 p-4 space-y-3">
-			<div className="flex items-start justify-between gap-3">
-				<div className="min-w-0">
-					<div className="text-xs font-bold text-(--text)">Volumes &amp; Bind Mounts</div>
-					<div className="text-[11px] text-(--text-muted) mt-0.5 leading-relaxed">
-						Use a named Docker volume (e.g. <code>asf-config</code>) or an absolute host path (e.g. <code>/srv/data</code>).
-					</div>
-				</div>
-				<Button type="button" size="sm" variant="secondary" onClick={addRow} className="shrink-0 whitespace-nowrap rounded-full">
+		<Card
+			variant="recessed"
+			size="sm"
+			title="Volumes & Bind Mounts"
+			description={
+				<>
+					Use a named Docker volume (e.g. <code>asf-config</code>) or an absolute host path (e.g. <code>/srv/data</code>).
+				</>
+			}
+			headerActions={
+				<Button type="button" size="sm" variant="secondary" shape="pill" onClick={addRow} className="shrink-0 whitespace-nowrap">
 					<Plus className="h-3.5 w-3.5" /> Add Mount
 				</Button>
-			</div>
-
+			}
+		>
 			<datalist id={datalistId}>
 				{dockerVolumes.map((name) => (
 					<option key={name} value={name} />
@@ -66,6 +68,7 @@ export function VolumeMountEditor({ value, onChange }: { value: ProjectVolumeMou
 					{value.map((row, idx) => (
 						<div key={idx} className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr_auto_32px] items-center gap-2">
 							<Input
+								size="sm"
 								list={datalistId}
 								value={row.source}
 								onChange={(e) => updateRow(idx, { source: e.target.value })}
@@ -74,10 +77,11 @@ export function VolumeMountEditor({ value, onChange }: { value: ProjectVolumeMou
 								autoCorrect="off"
 								autoCapitalize="none"
 								spellCheck={false}
-								className="h-9 font-mono text-xs"
+								className="font-mono text-xs"
 							/>
 							<ArrowRight className="hidden sm:block h-3.5 w-3.5 text-(--text-muted)/60 shrink-0" aria-hidden="true" />
 							<Input
+								size="sm"
 								value={row.target}
 								onChange={(e) => updateRow(idx, { target: e.target.value })}
 								placeholder="/app/config"
@@ -85,35 +89,28 @@ export function VolumeMountEditor({ value, onChange }: { value: ProjectVolumeMou
 								autoCorrect="off"
 								autoCapitalize="none"
 								spellCheck={false}
-								className="h-9 font-mono text-xs"
+								className="font-mono text-xs"
 							/>
-							<button
+							<Button
 								type="button"
+								size="xs"
+								variant={row.readOnly ? 'primary' : 'secondary'}
+								shape="pill"
 								aria-pressed={Boolean(row.readOnly)}
 								onClick={() => updateRow(idx, { readOnly: !row.readOnly })}
 								title={row.readOnly ? 'Read-only mount (click for read-write)' : 'Read-write mount (click for read-only)'}
-								className={`inline-flex h-9 cursor-pointer items-center justify-center gap-1 rounded-full border px-3 font-mono text-[11px] font-semibold transition ${
-									row.readOnly
-										? 'border-(--accent)/45 bg-(--accent)/15 text-(--accent)'
-										: 'border-(--border)/15 bg-(--background)/60 text-(--text-muted) hover:text-(--text)'
-								}`}
+								className="font-mono"
 							>
 								<Lock className="h-3 w-3" />
 								{row.readOnly ? 'RO' : 'RW'}
-							</button>
-							<button
-								type="button"
-								onClick={() => removeRow(idx)}
-								title="Remove mount"
-								aria-label="Remove mount"
-								className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-(--text-muted) transition hover:bg-[var(--accent-red)]/10 hover:text-[var(--accent-red)]"
-							>
+							</Button>
+							<Button type="button" size="icon-xs" variant="danger" ghost shape="pill" onClick={() => removeRow(idx)} title="Remove mount" aria-label="Remove mount">
 								<Trash2 className="h-3.5 w-3.5" />
-							</button>
+							</Button>
 						</div>
 					))}
 				</div>
 			)}
-		</div>
+		</Card>
 	);
 }
